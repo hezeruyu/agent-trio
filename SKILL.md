@@ -1,0 +1,48 @@
+---
+name: agent-trio
+description: >
+  在本机 Windows 上通过命令行委派任务给 Codex、ZCode 或 Antigravity CLI，取回最终回复，
+  恢复会话，查询模型和会话，或检查三个后端。用户要求跨代理调用或排查这些调用时使用。
+---
+
+# Agent Trio
+
+从本 Skill 目录运行 [scripts/trio.mjs](scripts/trio.mjs)。Windows 上使用 Node.js 24 或更新版本。运行前确认任务适合交给所选代理和模型提供商，并传入任务所在的 `--cwd`。
+
+```powershell
+# 在各自宿主中使用其安装目录
+$trio = "$env:USERPROFILE\.codex\skills\agent-trio\scripts\trio.mjs"
+# ZCode 中使用 $env:USERPROFILE\.zcode\skills\agent-trio\scripts\trio.mjs
+# Antigravity 中使用 $env:USERPROFILE\.gemini\config\skills\agent-trio\scripts\trio.mjs
+
+node $trio doctor --json
+node $trio list-models --target zcode --json
+node $trio list-sessions --target codex --limit 5 --json
+
+# Codex → ZCode
+node $trio exec --from codex --target zcode --cwd (Get-Location).Path --permission-mode plan --disallowed-tools 'Bash,Edit,Write' --prompt '只读回答，无需调用工具。' --json
+# ZCode → Codex
+node $trio exec --from zcode --target codex --cwd (Get-Location).Path --prompt '只读回答，无需调用工具。' --json
+# Antigravity → Codex 或 ZCode
+node $trio exec --from gemini --target codex --cwd (Get-Location).Path --prompt-file 'C:\path\task.txt' --json
+# Codex → Antigravity CLI（需要官方 agy 已安装并完成首次登录）
+node $trio exec --from codex --target gemini --cwd (Get-Location).Path --permission-mode plan --prompt '只读回答，无需调用工具。' --json
+```
+
+- `exec` 或 `resume` 只接收一种 prompt 输入。多行或带引号的文本可用 UTF-8 `--prompt-file`，或通过管道传给 `--prompt-stdin` 并结束输入。
+- `resume --session-id ID` 从 `list-sessions` 获取 ID。Codex 使用 UUID，ZCode 使用 `sess_…`，Antigravity CLI 使用会话 UUID。恢复前确认会话空闲。Codex 和 ZCode 优先沿用原工作目录。Codex 读取不到原目录时须提供 `--cwd`。调度器保持原生锁保护，不提供强制接管。
+- 省略 `--json` 时，成功的模型调用只输出最终文本。JSON 返回 `ok`、`exitCode`、`response`、`sessionId`、`durationMs` 和后端有提供的模型与用量字段。排障时可指定 `--log-file`，以 JSONL 追加调度时间、退出码和会话元数据。日志只记录调度元数据。`--output-last-message` 在成功时将文本写入新的 UTF-8 文件。
+- 根调用用 `--from` 标识当前宿主。子调用继承 `AGENT_TRIO_DEPTH`、`AGENT_TRIO_MAX_DEPTH`、`AGENT_TRIO_CHAIN`，每次执行或恢复追加目标并增加一跳。默认最多两跳。达到上限、目标已在链上或继承链无效时退出 `4`。沿用已继承的调用链。查询和 `doctor` 不消耗调用深度。
+- 退出码 `0` 成功，`1` 后端或 I/O 失败，`2` 会话占用，`3` 后端不可用或 `doctor` 发现至少一项未就绪，`4` 调用链阻断，`5` 参数错误。`doctor` 不提交模型请求，连接和额度以实际执行结果为准。
+
+## 后端选择
+
+| 后端 | 模型、权限与查询 |
+| --- | --- |
+| Codex | 默认 `gpt-6.2-sol` 和 `high`。快速探测可降低到 `low`。支持 `--service-tier fast\|default`。采用 `invoke-codex` 的 `openai-https` 配置，使用 Windows 非交互所需的 `--dangerously-bypass-approvals-and-sandbox`。权限模式接受 `full-access`。模型列表取自当前 CLI 自带目录。 |
+| ZCode | 随包提供 ZCode 适配器。新会话默认使用本机排序中首个启用的模型，可用 `--provider` 和 `--model` 指定。可通过 `AGENT_TRIO_ZCODE_PROVIDER` 设置新会话默认供应商。恢复默认沿用会话设置。新会话默认 `yolo`，只读可用 `plan` 并限制工具。 |
+| Gemini | `--target gemini` 使用官方 `agy` 的 headless stream JSON，支持 `--model`、`--reasoning` 和 `--permission-mode plan\|auto\|accept-edits`。模型和会话查询的原生表格在 JSON 的 `nativeText` 字段。首次登录由 `agy` 自己管理。 |
+
+Codex 默认走 HTTPS。系统 TUN 下若 Windows 代理回退超时，试用 `--no-system-proxy-fallback`。指定 `--provider openai` 会采用 Codex 原生传输。Codex 和 ZCode 采用本机原生登录与配置，用 `list-models --target zcode --json` 查看本机可用的供应商和模型元数据。
+
+Antigravity 桌面 `agy-node.cmd` 提供 Electron Node 运行时。桌面 `ConversationService` 文档提供创建会话和查询运行状态，未提供最终回复正文读取方法。只有桌面应用时，`doctor` 会标记 `agy-missing`，外部入站调用退出 `3`。Antigravity 本身可以通过本 Skill 委派给 Codex 和 ZCode。独立的 Gemini CLI 或 Antigravity Python SDK 需要各自单独配置。本入口的 Gemini 通道使用 `agy`。 [官方安装](https://antigravity.google/docs/getting-started/) · [Headless 模式](https://antigravity.google/docs/cli/headless/)

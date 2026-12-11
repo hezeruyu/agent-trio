@@ -1,0 +1,8 @@
+# Local prompts, logs, and scratch files
+work/
+.env
+.env.*
+*.log
+*.jsonl
+*.sqlite*
+node_modules/
