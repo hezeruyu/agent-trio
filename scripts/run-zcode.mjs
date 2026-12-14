@@ -466,6 +466,39 @@ function buildAttachments(attachPaths) {
   });
 }
 
+// Only a strictly newer timestamp for this turn is evidence of activity.
+// Never count an open session, a running row, or unrelated database writes.
+function watchTurnUsage(file, session, since, interval, notify) {
+  if (!interval || !process.connected) return;
+  let latest = since - 1;
+  const timer = setInterval(() => {
+    if (!process.connected || !fs.existsSync(file)) return;
+    let db;
+    try {
+      db = openDbReadOnly(file);
+      const now = Date.now();
+      let seen = latest;
+      for (const [table, first] of [["tool_usage","first_output_at"], ["model_usage","first_token_at"]]) {
+        try {
+          const hasFirst = db.prepare("PRAGMA table_info(" + table + ")").all().some(c => c.name === first);
+          const fields = ["completed_at", ...(hasFirst ? [first] : [])].map(col =>
+            "MAX(CASE WHEN " + col + " BETWEEN started_at AND $now THEN " + col + " END)");
+          const row = db.prepare("SELECT MAX(started_at), " + fields.join(", ") +
+            " FROM " + table + " WHERE session_id=$session AND started_at BETWEEN $since AND $now")
+            .get({$session:session, $since:since, $now:now});
+          for (const t of Object.values(row)) if (Number.isSafeInteger(t)) seen = Math.max(seen,t);
+        } catch { /* Older databases may have only one usage table. */ }
+      }
+      if (seen > latest) {
+        latest = seen;
+        notify("heartbeat");
+      }
+    } catch { /* A busy or missing database never counts as progress. */ }
+    finally { db?.close(); }
+  }, interval);
+  return timer.unref();
+}
+
 function currentUsage(file, sessionId, since) {
   if (!fs.existsSync(file)) return null;
   let db;
@@ -529,6 +562,7 @@ async function runProtocolSession(paths, mode, args) {
       "runtime": { type: "string", default: "node" },
       "output-last-message": { type: "string" },
       timeout: { type: "string", default: "600" },
+      "activity-poll-ms": {type:"string", default:"0"},
       json: { type: "boolean", default: false },
     },
     strict: true,
@@ -630,6 +664,10 @@ async function runProtocolSession(paths, mode, args) {
     throw new Error("--timeout must be an integer from 0 to 86400.");
   }
   const timeoutMs = Number(values.timeout) * 1000;
+  const pollMs = Number(values["activity-poll-ms"]);
+  if (!Number.isInteger(pollMs) || (pollMs !== 0 && (pollMs < 200 || pollMs > 5000))) {
+    throw new Error("Invalid activity polling interval.");
+  }
 
   const spawnExe =
     values.runtime === "electron" ? paths.zcodeExe : process.execPath;
@@ -910,7 +948,13 @@ async function runProtocolSession(paths, mode, args) {
     const sentAt = Date.now();
     sent = true;
     report("processing");
-    const [turnOutcome] = await Promise.all([turnPromise, rpc("session/send", sendParams)]);
+    const usageWatch = watchTurnUsage(paths.dbPath, sessionId, sentAt, pollMs, report);
+    let turnOutcome;
+    try {
+      [turnOutcome] = await Promise.all([turnPromise, rpc("session/send", sendParams)]);
+    } finally {
+      clearInterval(usageWatch);
+    }
     sent = false;
     const read = await rpc("session/read", { sessionId });
     const snapAfter = read?.value ?? read;

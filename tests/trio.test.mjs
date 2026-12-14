@@ -211,6 +211,41 @@ test("no total deadline: current-session activity extends the idle deadline", t 
   assert.equal(JSON.parse(quiet.out).failureKind, "idle-timeout");
 });
 
+function activityFixture(t) {
+  const result = usageFixture(t, false);
+  const db = new DatabaseSync(join(result.home, ".zcode/cli/db/db.sqlite"));
+  db.exec("CREATE TABLE tool_usage(session_id TEXT, started_at INTEGER, completed_at INTEGER)");
+  db.exec("CREATE TABLE model_usage(session_id TEXT, started_at INTEGER, first_token_at INTEGER, completed_at INTEGER)");
+  db.close();
+  return result;
+}
+
+test("this session's tool_usage rows keep a quiet turn alive past the idle timeout", t => {
+  const r = activityFixture(t).run("usage-activity", ["--timeout", "0", "--idle-timeout", "2"]);
+  assert.equal(r.code, 0, r.err + r.out);
+  assert.equal(JSON.parse(r.out).response, "NEW-ANSWER");
+});
+
+test("first token and completion on a single model row count as separate activity", t => {
+  const r = activityFixture(t).run("usage-model", ["--timeout", "0", "--idle-timeout", "2"]);
+  assert.equal(r.code, 0, r.err + r.out);
+  assert.equal(JSON.parse(r.out).response, "NEW-ANSWER");
+});
+
+test("tool_usage rows for another session or an old record never extend the idle deadline", t => {
+  for (const scenario of ["usage-other", "usage-stale"]) {
+    const r = activityFixture(t).run(scenario, ["--timeout", "0", "--idle-timeout", "2"]);
+    assert.equal(r.code, 1, scenario + ": " + r.out);
+    assert.equal(JSON.parse(r.out).failureKind, "idle-timeout");
+  }
+});
+
+test("an unchanged in-progress tool row does not postpone the idle deadline", t => {
+  const r = activityFixture(t).run("usage-static", ["--timeout", "0", "--idle-timeout", "2"]);
+  assert.equal(r.code, 1, r.out);
+  assert.equal(JSON.parse(r.out).failureKind, "idle-timeout");
+});
+
 test("activity never extends a fixed ZCode deadline", t => {
   const r = fixture(t).run("pulses", ["--timeout", "1", "--idle-timeout", "2"]);
   assert.equal(r.code, 1);

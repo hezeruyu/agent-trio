@@ -30,6 +30,38 @@ createInterface({ input: process.stdin }).on("line", line => {
         return reply({});
       }
       if (scenario === "noise") send(null);
+      if (["usage-activity", "usage-model", "usage-other", "usage-stale", "usage-static"].includes(scenario)) {
+        const { DatabaseSync } = require("node:sqlite");
+        const dbFile = require("node:path").join(process.env.HOME, ".zcode/cli/db/db.sqlite");
+        const write = (session, startedAt, completedAt) => {
+          const db = new DatabaseSync(dbFile, { timeout: 500 });
+          try {
+            db.prepare("INSERT INTO tool_usage(session_id,started_at,completed_at) VALUES(?,?,?)")
+              .run(session, startedAt, completedAt);
+          } finally { db.close(); }
+        };
+        if (scenario === "usage-model") {
+          const db = new DatabaseSync(dbFile, { timeout: 500 });
+          db.prepare("INSERT INTO model_usage(session_id,started_at) VALUES(?,?)").run(sessionId, Date.now());
+          setTimeout(() => db.prepare("UPDATE model_usage SET first_token_at=?").run(Date.now()), 1200);
+          setTimeout(() => {
+            db.prepare("UPDATE model_usage SET completed_at=?").run(Date.now());
+            db.close();
+          }, 2400);
+        } else if (scenario === "usage-stale") {
+          const old = Date.now() - 600000;
+          write(sessionId, old, old);
+        } else if (scenario === "usage-static") {
+          write(sessionId, Date.now(), null);
+        } else {
+          const active = scenario === "usage-activity" ? sessionId : "sess_other";
+          const timer = setInterval(() => write(active, Date.now(), null), 500);
+          setTimeout(() => clearInterval(timer), 5000).unref();
+        }
+        setTimeout(() => send({method: "state.updated",
+          params: {sessionId, reason: "prompt_completed"}}), scenario === "usage-model" ? 3600 : 5000);
+        return reply({});
+      }
       if (scenario === "current-usage") {
         const { DatabaseSync }=require("node:sqlite");
         const db=new DatabaseSync(require("node:path").join(process.env.HOME,".zcode/cli/db/db.sqlite"));

@@ -219,6 +219,7 @@ function runProcess(binary, args, { cwd, env, input, onLine, onEvent, timeout = 
       if (!stopReason && child.exitCode === null && child.signalCode === null) idle?.refresh();
     };
     if (onPhase) child.on("message", phase => {
+      if (phase === "heartbeat") return pulse();
       if (phase !== "session" && phase !== "processing" && phase !== "reply") return;
       pulse();
       onPhase(phase);
@@ -564,6 +565,8 @@ async function runZCode(context) {
   }
   const prompt = await context.readPrompt();
   args.push("--prompt-stdin", "--timeout", String(timeout));
+  // A session can keep using tools without streaming state.updated.
+  if (context.idleTimeout) args.push("--activity-poll-ms", String(Math.min(5000, context.idleTimeout * 200)));
   const run = await zcodeCommand(args, { env, input: prompt, timeout: timeout ? timeout + 10 : 0,
     idleTimeout: context.idleTimeout, watch: context.watch,
     onPhase: context.activity ?? (context.idleTimeout ? () => {} : undefined),
