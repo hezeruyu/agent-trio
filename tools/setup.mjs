@@ -1,6 +1,7 @@
 // Windows installer, run with Node.js 24. Sync holds all three installation locks.
 // Old installations are renamed outside skills/, never recursively deleted.
 import { createHash, randomUUID } from 'node:crypto';
+import { spawnSync } from 'node:child_process';
 import { lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, rmdirSync, unlinkSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -310,6 +311,60 @@ export function createInstaller({home=homedir(), bundle=source, move=renameSync}
   return {status,change,bundleVersion,sync,verify};
 }
 
+const guidance = {
+  codex: {
+    ready:'已找到 CLI，登录检查通过',
+    missing:'未找到 codex.exe。请先启动 Codex 并登录，或设置 AGENT_TRIO_CODEX_EXE',
+    'check-login':'请打开 Codex 完成登录，再检查 codex login status',
+  },
+  zcode: {
+    ready:'找到已启用的本机模型',
+    missing:'请先打开 ZCode 并配置模型。非默认安装目录可设置 ZCODE_INSTALL_DIR',
+    'check-catalog':'请在 ZCode 启用模型并核对本机 zcode-routing.json',
+  },
+  gemini: {
+    'cli-ready':'已找到支持无界面调用的 agy。首次使用前请运行 agy 完成登录',
+    'agy-missing':'还需要官方 agy CLI。请在 https://antigravity.google/docs/getting-started/ 选择 Antigravity CLI 和 Windows',
+    'check-cli-version':'请更新官方 agy CLI 并检查 AGENT_TRIO_AGY_EXE',
+  },
+};
+const names={codex:'Codex',zcode:'ZCode',gemini:'Antigravity'};
+
+// Never relay arbitrary CLI output, local paths or provider details to the setup screen.
+export function clientSummary(backends) {
+  return Object.keys(hosts).map(host=>{
+    const code=backends?.[host]?.status;
+    const known=typeof code==='string' && Object.hasOwn(guidance[host],code);
+    const ready=known && code===(host==='gemini'?'cli-ready':'ready');
+    const message=known?guidance[host][code]:'检测未完成，请重试 node tools/setup.mjs check';
+    return {host,ready,line:(ready?'[通过] ':'[检查] ')+names[host]+'  '+message};
+  });
+}
+
+function checkClients() {
+  console.log('检查本机客户端，不调用模型，也不验证余额或网络。');
+  const probe=spawnSync(process.execPath,[join(source,'scripts','trio.mjs'),'doctor','--json'],
+    {encoding:'utf8',windowsHide:true,timeout:20000,maxBuffer:128*1024});
+  let result;
+  if (probe.status===0 || probe.status===3) {
+    try { result=JSON.parse(probe.stdout).backends; } catch {}
+  }
+  const summary=clientSummary(result);
+  for (const row of summary) console.log(row.line);
+  return summary.every(row=>row.ready);
+}
+
+function quickSetup(installer,options={}) {
+  const result=installer.sync(options);
+  const verified=installer.verify();
+  if (!verified.ok || verified.version!==result.version || verified.results.some(row=>row.busy))
+    throw Error('三端校验未通过，请执行 node tools/setup.mjs verify 检查。');
+  console.log('三端 Skill 已一致，本次更新 '+result.changed.length+' 处。SHA-256 '+verified.version);
+  for (const row of result.changed) if (row.backup) console.log(names[row.host]+' 备份编号 '+row.backup);
+  if (result.changed.length) console.log('请重启已打开的宿主，并在新会话中使用 agent-trio。');
+  if (!checkClients()) console.log('Skill 已安装。标记为「检查」的客户端仍需配置，其他客户端可独立使用。');
+}
+
 const labels={missing:'未安装',installed:'由安装器管理',modified:'检测到本地改动',manual:'旧版或手动安装',unknown:'无法识别，保留原状'};
 async function menu(installer) {
   const rl=createInterface({input:process.stdin,output:process.stdout});
@@ -322,13 +377,14 @@ async function menu(installer) {
         console.log(index+1,key==='gemini'?'Antigravity':key,labels[info.state], '可恢复备份',info.backups.length);
       } catch(e){console.log(index+1,key,e.message);}
     }
-    const choice=Number(await rl.question('\n选择宿主 1 / 2 / 3，4 同步三端，5 校验三端，直接回车退出  '));
+    const choice=Number(await rl.question('\n选择宿主 1 / 2 / 3，4 同步三端并检测（新电脑推荐），5 校验三端，6 只检测客户端，回车退出  '));
+    if(choice===6) return checkClients();
     if(choice===5) return console.log(encode(installer.verify()));
     if(choice===4) {
       const expected=items.map(installer.status);
       console.log('将安装或更新全部三个宿主，现有本地改动会归档。');
       if((await rl.question('输入 YES 同步，其他输入退出  ')).trim()!=='YES') return;
-      return console.log(encode(installer.sync({archiveLocal:true,expected})));
+      return quickSetup(installer,{archiveLocal:true,expected});
     }
     const host=items[choice-1];
     if (!host) return;
@@ -360,11 +416,17 @@ async function main(){
   const {values,positionals}=parseArgs({allowPositionals:true,options:{
     host:{type:'string'},'archive-local':{type:'boolean'},backup:{type:'string'},help:{type:'boolean'},
   }});
-  if(values.help) return console.log('node tools/setup.mjs [status|install|uninstall|restore|recover|sync|verify] --host codex|gemini|zcode [--archive-local] [--backup ID]');
+  if(values.help) return console.log('node tools/setup.mjs [quick|check|status|install|uninstall|restore|recover|sync|verify] [--host codex|gemini|zcode] [--archive-local] [--backup ID]');
   const installer=createInstaller();
   if (!positionals.length) return menu(installer);
   const [action]=positionals;
   if (positionals.length!==1) throw Error('请指定一项操作');
+  if(action==='quick' || action==='check'){
+    if(Object.keys(values).length) throw Error('quick 和 check 不接受额外参数');
+    if(action==='quick') return quickSetup(installer);
+    if(!checkClients()) process.exitCode=3;
+    return;
+  }
   if(action==='sync' || action==='verify'){
     if(values.host || values.backup) throw Error('三端操作不接受 --host 或 --backup');
     const result=action==='sync'?installer.sync({archiveLocal:values['archive-local']}):installer.verify();

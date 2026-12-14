@@ -1,10 +1,38 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createInstaller, hosts } from '../tools/setup.mjs';
+import { createInstaller, hosts, clientSummary } from '../tools/setup.mjs';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync,
   readdirSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
+
+test('setup reports only expected client statuses, including desktop without agy',()=>{
+  const rows=clientSummary({codex:{status:'ready',detail:'opaque detail'},zcode:{status:'check-catalog'},
+    gemini:{desktop:true,status:'agy-missing',binary:'private path'}});
+  assert.deepEqual(rows.map(row=>row.ready),[true,false,false]);
+  assert.match(rows[1].line,/启用模型/);
+  assert.match(rows[2].line,/官方 agy CLI/);
+  assert.doesNotMatch(JSON.stringify(rows),/opaque|private path/);
+  assert.ok(clientSummary({codex:{status:'__proto__'},zcode:{status:'cli-ready'}}).every(row=>!row.ready));
+});
+
+test('quick setup verifies a new home and leaves manual edits alone on repeat',t=>{
+  const {home,status}=fixture(t);
+  const run=(...args)=>spawnSync(process.execPath,[resolve(import.meta.dirname,'../tools/setup.mjs'),'quick',...args],
+    {encoding:'utf8',windowsHide:true,env:{...process.env,USERPROFILE:home,HOME:home,LOCALAPPDATA:home,
+      APPDATA:home,AGENT_TRIO_CODEX_EXE:'missing',AGENT_TRIO_AGY_EXE:'missing',ZCODE_INSTALL_DIR:home}});
+  const first=run();
+  assert.equal(first.status,0,first.stderr);
+  assert.match(first.stdout,/更新 3 处/);
+  assert.match(first.stdout,/官方 agy CLI/);
+  assert.equal(new Set(Object.keys(hosts).map(key=>status(key).version)).size,1);
+  assert.match(run().stdout,/更新 0 处/);
+  const edited=join(status('codex').target,'scripts','metrics.mjs');
+  writeFileSync(edited,'// local change');
+  assert.equal(run().status,1);
+  assert.equal(run('--archive-local').status,1);
+  assert.equal(readFileSync(edited,'utf8'),'// local change');
+});
 
 function copyBundle(from,to) {
   mkdirSync(join(to,'scripts'),{recursive:true});

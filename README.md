@@ -6,7 +6,11 @@
 
 需要 Windows、Node.js 24，以及你计划调用的客户端。先在客户端完成原生登录。ZCode 还需要在桌面客户端配置可用的模型，Antigravity 需要安装官方 `agy` CLI。[Antigravity CLI 安装文档](https://antigravity.google/docs/getting-started/)
 
-解压后双击 `Setup-Windows.cmd`，选择一个宿主。确认显示的安装位置，选择安装或升级，输入 `YES` 后才会写入。安装不需要管理员权限，不会替你登录。安装后重启对应宿主。工具按下表操作默认技能目录，自定义目录请手动管理。
+**新电脑推荐**　解压后双击 `Setup-Windows.cmd`，选 **4**，核对已有安装后输入 `YES`。安装器同步三个宿主、核对 SHA-256，再逐项检测客户端。只安装一个宿主可以选 1、2 或 3。无需管理员权限。安装后重启对应宿主并新建会话。
+
+脚本化安装可运行 `node tools/setup.mjs quick`。遇到手动安装或本地修改会停下并保留原状。安装器菜单选 6 或运行 `node tools/setup.mjs check` 可单独复查客户端，不发起模型请求。检测只显示本地检查结论，未通过的客户端不会阻止其他端安装。单独检查时，需补充配置返回退出码 3。客户端检查不验证网络、额度或模型权限。
+
+先在 Codex 完成原生登录，在 ZCode 至少启用一个模型，并按 [Google 的 Windows CLI 指南](https://antigravity.google/docs/getting-started/) 安装并首次运行 `agy`。安装了 Antigravity 桌面版也请确认 `agy --version` 可用。电脑之间不迁移登录状态、供应商配置和历史记录。自定义技能目录请手动管理。
 
 | 宿主 | 安装目录 |
 | --- | --- |
@@ -92,6 +96,6 @@ Antigravity 新任务省略 `--model` 时，Skill 明确传入 `gemini-pro-orche
 
 ## 可选监控
 
-本候选版需要 scripts 下的全部 mjs 文件（包括 profile.mjs）。宿主登录由各客户端管理。看板集成遵循 SKILL.md 中的可选设置。可从看板的 Windows 启动菜单启用本机用户级关联，无需修改环境变量。Windows 联合包根目录的 README.md 提供免安装试用方法。
+运行时需要 scripts 下的全部 mjs 文件。宿主登录由各客户端管理。安装纯 Skill 即可使用，配套看板的可选设置见 SKILL.md。
 
 当前版本支持看板发起的本地取消请求。取消结果以退出码 6 和 cancelled 字段标记。它不会撤销已有修改，也无法保证远端立即停止计费。
