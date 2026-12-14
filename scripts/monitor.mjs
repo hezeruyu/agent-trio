@@ -2,7 +2,8 @@
 import { appendFileSync, mkdirSync, writeFileSync, existsSync, unlinkSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import path from "node:path";
-import { observerDirectory } from "./profile.mjs";
+import { spawn } from "node:child_process";
+import { desktopWindow, observerDirectory } from "./profile.mjs";
 import { redact, resultMetrics } from "./metrics.mjs";
 
 const ids = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
@@ -11,6 +12,26 @@ const names = { codex: "Codex", zcode: "ZCode", gemini: "Antigravity" };
 const errors = ["", "执行失败或未收到回复", "会话被占用", "后端不可用", "调用链受限", "参数错误"];
 const warn = () => console.error("Agent Trio: dashboard journal unavailable; continuing without tracking.");
 const safe = value => typeof value === "string" ? redact(value).slice(0, 200) : null;
+
+// The opt-in desktop app is an observer. Only the dispatch UUID crosses this
+// boundary, never argv, the prompt, the caller's cwd or provider variables.
+function wake(id, directory) {
+  if (process.platform !== "win32" || process.env.AGENT_TRIO_WINDOW === "0") return;
+  try {
+    const app = desktopWindow();
+    if (!app.enabled || !app.entry || app.history !== directory) return;
+    const env = {};
+    for (const name of ["SystemRoot","WINDIR","USERPROFILE","LOCALAPPDATA","APPDATA","TEMP","TMP",
+      "ProgramFiles","ProgramFiles(x86)","ProgramW6432","HOMEDRIVE","HOMEPATH","COMSPEC","PATHEXT"]) {
+      if (process.env[name]) env[name] = process.env[name];
+    }
+    env.PATH = [path.join(env.SystemRoot,"System32"),path.join(env.SystemRoot,"System32","WindowsPowerShell","v1.0")].join(";");
+    const worker = spawn(process.execPath, [app.entry,id], {
+      cwd: app.base, env, stdio:"ignore", detached:true, windowsHide:true,
+    });
+    worker.on("error", () => {}).unref();
+  } catch { /* The app is optional and cannot block or reject a turn. */ }
+}
 
 export function observeTurn(options, result, hop, started) {
   const dir = observerDirectory();
@@ -41,6 +62,7 @@ export function observeTurn(options, result, hop, started) {
       }) + line("process", { pid: process.pid }), { flag: "wx", mode: 0o600 });
     } catch { warn(); return; }
   }
+  if (!wrapped && hop.depth === 1) wake(id, directory);
   result.dispatchId = id;
   Object.assign(hop.environment, {
     AGENT_TRIO_MONITOR: "1", AGENT_TRIO_DASHBOARD_DIR: directory, AGENT_TRIO_PARENT_ID: id,

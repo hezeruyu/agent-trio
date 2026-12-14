@@ -42,3 +42,31 @@ export function dashboardDirectory(fallback,env=process.env,home=homedir()) {
   const profile=desktopProfile(home);
   return profile.enabled ? profile.history : resolve(fallback);
 }
+
+// A local version pointer selects an installed snapshot, never a command or arbitrary path.
+export function desktopWindow(home=homedir()) {
+  const profile=desktopProfile(home);
+  const marker=join(profile.base,'desktop-window.v1');
+  const root=join(profile.base,'windows');
+  const info={...profile,windowMarker:marker,root,version:null,entry:null};
+  const stat=file=>lstatSync(file,{throwIfNoEntry:false});
+  if (profile.invalid) return info;
+  try {
+    const parent=stat(root);
+    if (parent && (!parent.isDirectory() || parent.isSymbolicLink())) throw Error();
+    const file=stat(marker);
+    if (!file) return info;
+    if (!file.isFile() || file.isSymbolicLink() || file.size!==65) throw Error();
+    const version=readFileSync(marker,'utf8').match(/^([a-f0-9]{64})\n$/)?.[1];
+    if (!version) throw Error();
+    const folder=join(root,version);
+    for (const dir of [folder,join(folder,'tools')]) {
+      const item=stat(dir);
+      if (!item || !item.isDirectory() || item.isSymbolicLink()) throw Error();
+    }
+    const entry=join(folder,'tools','wake.mjs');
+    const launch=stat(entry);
+    if (!launch?.isFile() || launch.isSymbolicLink()) throw Error();
+    return {...info,version,entry};
+  } catch { return {...info,invalid:true}; }
+}

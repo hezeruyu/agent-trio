@@ -58,3 +58,5 @@ Antigravity 桌面 `agy-node.cmd` 提供 Electron Node 运行时。桌面 `Conve
 安装时保留 scripts 下的全部 mjs 文件。看板默认关闭。用户可以通过配套桌面看板启用当前用户的本地关联，或者为宿主同时设置 `AGENT_TRIO_MONITOR=1` 和 `AGENT_TRIO_DASHBOARD_DIR`。前者默认写到 `%USERPROFILE%\.agent-trio\history`，后者优先使用指定目录。`AGENT_TRIO_MONITOR=0` 可关闭当前进程的直接调用监控。
 
 根调用带 `--from`，嵌套调用继承来源和 `AGENT_TRIO_PARENT_ID`。可用 `--title` 提供不含敏感内容的短标题。直接执行 exec 或 resume 时只记录元数据和固定活动类别，不记录提示词、回复、工具参数或中间文本。通过配套 tools/dispatch.mjs 派单时，看板通常还会记录脱敏后的回复正文，可选择 `--metadata-only`。看板记录和 `--log-file` 相互独立。查询命令不产生直接调用的看板日志。
+
+Windows 用户在配套 Dashboard 中启用自动唤起后，使用固定目录的顶层 `exec` 与 `resume` 会尝试打开或复用本机只读看板。启动与模型执行相互独立。嵌套调用与看板自身派单不会另开窗口。单次设置 `AGENT_TRIO_WINDOW=0` 可只关闭弹窗，保留原来的监控行为。
