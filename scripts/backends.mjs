@@ -41,7 +41,7 @@ export function zcodeRoute(command, options, base = home, override = process.env
   const same = [config.provider,config.alias].some(x => x?.toLowerCase() === provider.toLowerCase());
   return {provider,model: model ?? (same && command === "exec" ? config.model : undefined)};
 }
-const codexModel = "gpt-6.2-sol";
+const codexModel = "gpt-6.3-astra";
 const uuid = /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i;
 
 const agyDocs = "https://antigravity.google/docs/cli/headless/";
@@ -428,6 +428,7 @@ async function runCodex(context) {
     if (run.code !== 0 || !Array.isArray(models)) return backendFailure("Codex model catalog", run);
     return success({ source: "bundled-catalog", models: models.map((model) => ({
       providerId: provider, modelId: model.slug, name: model.display_name,
+      recommended: model.slug === codexModel,
       defaultReasoning: model.slug === codexModel ? "high" : model.default_reasoning_level,
       reasoningLevels: model.supported_reasoning_levels?.map((level) => level.effort),
     })) });

@@ -39,7 +39,7 @@ node $trio exec --from codex --target gemini --cwd (Get-Location).Path --permiss
 
 | 后端 | 模型、权限与查询 |
 | --- | --- |
-| Codex | 默认 `gpt-6.2-sol` 和 `high`。快速探测可降低到 `low`。支持 `--service-tier fast\|default`。采用 `invoke-codex` 的 `openai-https` 配置，新任务优先指定 `--permission-mode read-only`，必要时使用 `workspace-write`。未指定时为兼容旧调用仍使用 `full-access`，续接仅支持此模式，会绕过审批和沙箱。客户端不支持沙箱时不会自动升级权限。模型列表取自当前 CLI 自带目录。 |
+| Codex | 推荐且默认使用 GPT-6.3 Astra（`gpt-6.3-astra`），默认思考强度为 `high`。快速探测可降低到 `low`。支持 `--service-tier fast\|default`。采用 `invoke-codex` 的 `openai-https` 配置，新任务优先指定 `--permission-mode read-only`，必要时使用 `workspace-write`。未指定时为兼容旧调用仍使用 `full-access`，续接仅支持此模式，会绕过审批和沙箱。客户端不支持沙箱时不会自动升级权限。模型列表取自当前 CLI 自带目录。 |
 | ZCode | 随包提供 ZCode 适配器。新会话优先采用本机 `~/.agent-trio/zcode-routing.json` 的供应商和模型，未配置时使用本机排序中首个启用的模型，可用 `--provider` 和 `--model` 指定。可通过 `AGENT_TRIO_ZCODE_PROVIDER` 设置新会话默认供应商。恢复默认沿用会话设置。新会话默认 `yolo`，只读可用 `plan` 并限制工具。 |
 | Gemini | `--target gemini` 使用官方 `agy` 的 headless stream JSON，支持 `--model`、`--reasoning` 和 `--permission-mode plan\|auto\|accept-edits`。模型和会话查询的原生表格在 JSON 的 `nativeText` 字段。首次登录由 `agy` 自己管理。 |
 

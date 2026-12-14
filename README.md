@@ -62,7 +62,7 @@ node $trio exec --from codex --target zcode --cwd (Get-Location).Path --permissi
 
 派发方用 `--from`，接收方用 `--target`，两者可从 `codex`、`zcode` 和 `gemini` 中选择。`gemini` 对应官方 Antigravity CLI。嵌套派单会继承调用链，默认最多两跳，遇到环路时退出。恢复会话前，调度器检查会话是否被占用。
 
-ZCode 在新会话中使用本机配置里首个启用的模型。用 `--provider` 和 `--model` 精确指定，或设置 `AGENT_TRIO_ZCODE_PROVIDER` 作为新会话的默认供应商。Codex 默认使用 `gpt-6.2-sol/high` 和 HTTPS。新任务建议显式指定 `--permission-mode read-only`，需要修改工作区时可指定 `workspace-write`。CLI 兼容旧版，省略时仍为 `full-access`，会绕过审批与沙箱。Codex 续接目前仅支持全权限。交互权限、恢复方式、退出码等参数见 [SKILL.md](SKILL.md)。
+ZCode 在新会话中使用本机配置里首个启用的模型。用 `--provider` 和 `--model` 精确指定，或设置 `AGENT_TRIO_ZCODE_PROVIDER` 作为新会话的默认供应商。Codex 推荐且默认使用 `gpt-6.3-astra/high` 和 HTTPS。模型列表中该项标为 `recommended: true`，显式指定的 `--model` 优先。新任务建议显式指定 `--permission-mode read-only`，需要修改工作区时可指定 `workspace-write`。CLI 兼容旧版，省略时仍为 `full-access`，会绕过审批与沙箱。Codex 续接目前仅支持全权限。交互权限、恢复方式、退出码等参数见 [SKILL.md](SKILL.md)。
 
 桌面路径和登录由各自客户端管理。ZCode 安装在非默认位置时，可以设置 `ZCODE_INSTALL_DIR`。
 
