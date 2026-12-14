@@ -591,6 +591,20 @@ async function runZCode(context) {
   return success({ ...details, backendExitCode: run.code, response: reply.response });
 }
 
+// Resolve before journaling so the dashboard also sees the requested model.
+// Resuming without an explicit model must preserve the existing session.
+export function agyModel(command, options) {
+  const neon = "gemini-pro-orchestrator-neon";
+  const model = options.model ?? (command === "exec" ? neon : undefined);
+  if (model === "orchestrator-neon-high" || model === neon + "-high") {
+    invalid("Use --model " + neon + " without --reasoning. gemini-4-neon-high is a different model.");
+  }
+  if (model === neon && options.reasoning !== undefined) {
+    invalid(neon + " does not support --reasoning. Omit it or explicitly select a compatible --model.");
+  }
+  return model;
+}
+
 async function runGemini(context) {
   const { command, options, cwd, env, limit, timeout } = context;
   const binary = agyBinary();

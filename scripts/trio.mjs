@@ -4,7 +4,7 @@ import { randomUUID } from "node:crypto";
 import path from "node:path";
 import { parseArgs } from "node:util";
 import { observeTurn } from "./monitor.mjs";
-import { backends, doctor } from "./backends.mjs";
+import { agyModel, backends, doctor } from "./backends.mjs";
 
 const targets = Object.keys(backends);
 const commands = ["exec", "resume", "list-models", "list-sessions", "doctor"];
@@ -35,6 +35,7 @@ const help = `Usage: node trio.mjs <command> [options]
 Turn options:
   --title TEXT  Optional dashboard label (1-120 characters)
   --cwd DIR  --from codex|zcode|gemini  --provider ID  --model ID  --reasoning LEVEL
+  Antigravity exec defaults to gemini-pro-orchestrator-neon without --reasoning.
   --service-tier default|fast (Codex)     --permission-mode MODE (see SKILL.md)
   --prompt TEXT | --prompt-file UTF8_FILE | --prompt-stdin
   --output-last-message FILE  --timeout SECONDS (default: 0, no total limit)
@@ -233,6 +234,7 @@ try {
       }
     }
     if (isTurn) validatePromptSource(options);
+    if (isTurn && result.target === "gemini") options.model = agyModel(command, options);
     try {
       validatePaths(options);
     } catch (error) {

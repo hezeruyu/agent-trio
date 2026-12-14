@@ -17,6 +17,7 @@ $trio = "$env:USERPROFILE\.codex\skills\agent-trio\scripts\trio.mjs"
 
 node $trio doctor --json
 node $trio list-models --target zcode --json
+node $trio list-models --target gemini --json
 node $trio list-sessions --target codex --limit 5 --json
 
 # Codex → ZCode
@@ -26,7 +27,7 @@ node $trio exec --from zcode --target codex --cwd (Get-Location).Path --permissi
 # Antigravity → Codex 或 ZCode
 node $trio exec --from gemini --target codex --cwd (Get-Location).Path --permission-mode read-only --prompt-file 'C:\path\task.txt' --json
 # Codex → Antigravity CLI（需要官方 agy 已安装并完成首次登录）
-node $trio exec --from codex --target gemini --cwd (Get-Location).Path --permission-mode plan --prompt '只读回答，无需调用工具。' --json
+node $trio exec --from codex --target gemini --model gemini-pro-orchestrator-neon --cwd (Get-Location).Path --permission-mode plan --prompt '只读回答，无需调用工具。' --json
 ```
 
 - `exec` 或 `resume` 只接收一种 prompt 输入。多行或带引号的文本可用 UTF-8 `--prompt-file`，或通过管道传给 `--prompt-stdin` 并结束输入。提示词文件、输出文件与日志必须分开，指向同一文件的硬链接也会被拒绝。
@@ -42,11 +43,20 @@ node $trio exec --from codex --target gemini --cwd (Get-Location).Path --permiss
 | --- | --- |
 | Codex | 推荐且默认使用 GPT-6.3 Astra（`gpt-6.3-astra`），默认思考强度为 `high`。快速探测可降低到 `low`。支持 `--service-tier fast\|default`。采用 `invoke-codex` 的 `openai-https` 配置，新任务优先指定 `--permission-mode read-only`，必要时使用 `workspace-write`。未指定时为兼容旧调用仍使用 `full-access`，续接仅支持此模式，会绕过审批和沙箱。客户端不支持沙箱时不会自动升级权限。模型列表取自当前 CLI 自带目录。 |
 | ZCode | 随包提供 ZCode 适配器。新会话优先采用本机 `~/.agent-trio/zcode-routing.json` 的供应商和模型，未配置时使用本机排序中首个启用的模型，可用 `--provider` 和 `--model` 指定。可通过 `AGENT_TRIO_ZCODE_PROVIDER` 设置新会话默认供应商。恢复默认沿用会话设置。新会话默认 `yolo`，只读可用 `plan` 并限制工具。 |
-| Gemini | `--target gemini` 使用官方 `agy` 的 headless stream JSON，支持 `--model`、`--reasoning` 和 `--permission-mode plan\|auto\|accept-edits`。模型和会话查询的原生表格在 JSON 的 `nativeText` 字段。首次登录由 `agy` 自己管理。 |
+| Gemini | `--target gemini` 使用官方 `agy` 的 headless stream JSON，新任务默认 Orchestrator Neon。支持 `--model`、`--permission-mode plan\|auto\|accept-edits`，`--reasoning` 仅用于支持独立思考强度的模型。模型和会话查询的原生表格在 JSON 的 `nativeText` 字段。首次登录由 `agy` 自己管理。 |
 
 Codex 默认走 HTTPS。系统 TUN 下若 Windows 代理回退超时，试用 `--no-system-proxy-fallback`。指定 `--provider openai` 会采用 Codex 原生传输。Codex 和 ZCode 采用本机原生登录与配置，用 `list-models --target zcode --json` 查看本机可用的供应商和模型元数据。
 
 Antigravity 桌面 `agy-node.cmd` 提供 Electron Node 运行时。桌面 `ConversationService` 文档提供创建会话和查询运行状态，未提供最终回复正文读取方法。只有桌面应用时，`doctor` 会标记 `agy-missing`，外部入站调用退出 `3`。Antigravity 本身可以通过本 Skill 委派给 Codex 和 ZCode。独立的 Gemini CLI 或 Antigravity Python SDK 需要各自单独配置。本入口的 Gemini 通道使用 `agy`。 [官方安装](https://antigravity.google/docs/getting-started/) · [Headless 模式](https://antigravity.google/docs/cli/headless/)
+
+### Antigravity 派单规则
+
+- 新任务默认使用 `--model gemini-pro-orchestrator-neon`，省略 `--reasoning`。本机已验证该组合。不要拼接 `orchestrator-neon-high`，也不要给 Orchestrator Neon 传 `--reasoning high`。
+- 仅在用户明确指定 Carbon 时才使用它。注意 `gemini-pro-orchestrator` 对应 Carbon。遇到模型不可用、限额或超时，报告原因，不自动切换到 Carbon 或其他模型。续接前核对原会话模型，无法确认是否为 Carbon 时不要盲目续接。
+- 如需独立的 Neon High，先用 `list-models --target gemini --json` 核对本机列表。`gemini-4-neon-high` 与 Orchestrator Neon 是不同的模型选项。选择前者时直接传完整模型 ID，不追加思考等级。列表可见只代表可选，实际可用性以派单结果为准。
+- 派单后核对 `ok`、`requestedModel` 和 `modelId`。未收到模型实报时，只说明请求的型号。真实任务仍走默认看板路径。
+
+### ZCode 派单规则
 
 当本机已启用对应模型时，日常任务使用默认模型（DeepSeek Flash 默认 high，偏难任务可显式指定 `--reasoning max`），前端与视觉任务使用 `--model MiniMax-M4 --reasoning max`，复杂执行使用 `--model kimi-k3.1-pro --reasoning max`。用户明确指定的模型与推理等级优先。续接默认保留原会话配置。
 
