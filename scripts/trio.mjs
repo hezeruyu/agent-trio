@@ -1,13 +1,15 @@
 #!/usr/bin/env node
-import { appendFileSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { appendFileSync, lstatSync, mkdirSync, readFileSync, realpathSync, statSync, writeFileSync } from "node:fs";
+import { randomUUID } from "node:crypto";
 import path from "node:path";
 import { parseArgs } from "node:util";
+import { observeTurn } from "./monitor.mjs";
 import { backends, doctor } from "./backends.mjs";
 
 const targets = Object.keys(backends);
 const commands = ["exec", "resume", "list-models", "list-sessions", "doctor"];
 const turnOptions = [
-  "cwd", "from", "provider", "model", "reasoning", "service-tier", "permission-mode",
+  "title", "cwd", "from", "provider", "model", "reasoning", "service-tier", "permission-mode",
   "prompt", "prompt-file", "prompt-stdin", "output-last-message", "timeout",
   "disallowed-tools", "no-system-proxy-fallback",
 ];
@@ -31,6 +33,7 @@ const help = `Usage: node trio.mjs <command> [options]
   list-sessions --target ... [--limit N] [--search TEXT] [--cwd DIR]
 
 Turn options:
+  --title TEXT  Optional dashboard label (1-120 characters)
   --cwd DIR  --from codex|zcode|gemini  --provider ID  --model ID  --reasoning LEVEL
   --service-tier default|fast (Codex)     --permission-mode MODE (see SKILL.md)
   --prompt TEXT | --prompt-file UTF8_FILE | --prompt-stdin
@@ -38,7 +41,7 @@ Turn options:
   --disallowed-tools LIST (ZCode)         --no-system-proxy-fallback (Codex)
 
 All commands: --json  --log-file FILE
-Exit codes: 0 success, 1 backend/IO failure, 2 active session, 3 unavailable, 4 loop/depth, 5 usage.
+Exit codes: 0 success, 1 backend/IO failure, 2 active session, 3 unavailable, 4 loop/depth, 5 usage, 6 locally cancelled.
 `;
 
 class CliError extends Error {
@@ -89,12 +92,15 @@ function nextHop(target, source) {
   };
 }
 
-async function readPrompt(options) {
+function validatePromptSource(options) {
   const sources = [options.prompt !== undefined, options["prompt-file"] !== undefined,
     options["prompt-stdin"] === true];
   if (sources.filter(Boolean).length !== 1) {
     throw new CliError("Supply exactly one of --prompt, --prompt-file or --prompt-stdin.");
   }
+}
+
+async function readPrompt(options) {
   let prompt = options.prompt;
   if (options["prompt-file"] !== undefined) {
     prompt = readFileSync(path.resolve(options["prompt-file"]), "utf8");
@@ -110,18 +116,44 @@ async function readPrompt(options) {
   return prompt;
 }
 
-function validatePaths(options) {
-  const files = ["prompt-file", "output-last-message", "log-file"]
-    .filter((name) => options[name] !== undefined)
-    .map((name) => {
-      const file = path.resolve(options[name]);
-      return process.platform === "win32" ? file.toLowerCase() : file;
-    });
-  if (new Set(files).size !== files.length) {
-    throw new CliError("Prompt, output and log paths must be distinct.");
+// Resolve existing parents too, even for a new output file. A Windows
+// junction and its target may both point at the same destination.
+function destinationKey(file) {
+  let parent = file;
+  while (!lstatSync(parent, { throwIfNoEntry: false })) {
+    const next = path.dirname(parent);
+    if (next === parent) throw new CliError("File path has no accessible parent directory.");
+    parent = next;
   }
-  if (options["output-last-message"] && existsSync(options["output-last-message"])) {
-    throw new CliError("--output-last-message must be a new file.");
+  const base = realpathSync.native(parent);
+  if (parent !== file && !statSync(base).isDirectory()) {
+    throw new CliError("A parent path is not a directory.");
+  }
+  const resolved = path.resolve(base, path.relative(parent, file));
+  return process.platform === "win32" ? resolved.toLowerCase() : resolved;
+}
+
+function validatePaths(options) {
+  const paths = new Set();
+  const identities = new Set();
+  for (const name of ["prompt-file", "output-last-message", "log-file"]) {
+    if (options[name] === undefined) continue;
+    const file = path.resolve(options[name]);
+    const entry = lstatSync(file, { throwIfNoEntry: false });
+    if (name === "output-last-message" && entry) {
+      throw new CliError("--output-last-message must be a new file.");
+    }
+    const fileStat = statSync(file, { bigint: true, throwIfNoEntry: false });
+    if ((entry || name === "prompt-file") && !fileStat?.isFile()) {
+      throw new CliError("--" + name + " must refer to a regular file.");
+    }
+    const key = destinationKey(file);
+    const identity = fileStat?.ino ? fileStat.dev + "/" + fileStat.ino : null;
+    if (paths.has(key) || (identity && identities.has(identity))) {
+      throw new CliError("Prompt, output and log paths must be distinct.");
+    }
+    paths.add(key);
+    if (identity) identities.add(identity);
   }
   if (options.cwd && !statSync(path.resolve(options.cwd), { throwIfNoEntry: false })?.isDirectory()) {
     throw new CliError("--cwd must be an existing directory.");
@@ -131,8 +163,8 @@ function validatePaths(options) {
 function writeArtifact(file, body, append = false) {
   const destination = path.resolve(file);
   mkdirSync(path.dirname(destination), { recursive: true });
-  if (append) appendFileSync(destination, body, "utf8");
-  else writeFileSync(destination, body, { encoding: "utf8", flag: "wx" });
+  if (append) appendFileSync(destination, body, { encoding: "utf8", mode: 0o600 });
+  else writeFileSync(destination, body, { encoding: "utf8", flag: "wx", mode: 0o600 });
 }
 
 function printResult(result, json) {
@@ -156,6 +188,7 @@ const started = Date.now();
 const result = { ok: false, command: null, target: null, exitCode: 1 };
 let options;
 let logEnabled = false;
+let observation;
 try {
   const parsed = parseArgs({
     args: argv,
@@ -198,14 +231,23 @@ try {
         throw new CliError("--session-id is required for resume.");
       }
     }
-    validatePaths(options);
+    if (isTurn) validatePromptSource(options);
+    try {
+      validatePaths(options);
+    } catch (error) {
+      if (error instanceof CliError) throw error;
+      throw new CliError("Could not validate file paths (" + (error.code ?? "IO") + ").");
+    }
     const timeout = integer(options.timeout ?? "600", "--timeout", 1);
     if (timeout > 86400) throw new CliError("--timeout must be 86400 seconds or less.");
     const limit = integer(options.limit ?? "10", "--limit", 1);
     if (limit > 1000) throw new CliError("--limit must be 1000 or less.");
+    if (options.title?.trim().length > 120) throw new CliError("--title must be at most 120 characters.");
+    if (isTurn) observation = observeTurn(options, result, hop, started);
     if (options["log-file"]) {
+      result.dispatchId ??= randomUUID();
       writeArtifact(options["log-file"], JSON.stringify({
-        event: "dispatch", time: new Date(started).toISOString(), command, target: result.target,
+        event: "dispatch", dispatchId: result.dispatchId, time: new Date(started).toISOString(), command, target: result.target,
         chain: result.chain,
       }) + "\n", true);
       logEnabled = true;
@@ -222,8 +264,11 @@ try {
         cwd: path.resolve(options.cwd ?? process.cwd()),
         env: { ...process.env, ...hop?.environment },
         hopEnv: hop?.environment,
+        watch: observation?.watch,
+        activity: observation?.activity,
         readPrompt: () => readPrompt(options),
       };
+      delete context.env.AGENT_TRIO_JOURNAL_OWNER;
       Object.assign(result, await backend.run(context));
       if (result.ok && isTurn && options["output-last-message"]) {
         writeArtifact(options["output-last-message"], result.response);
@@ -242,7 +287,7 @@ if (!options?.help && argv.length > 0) {
     try {
       const { command, target, depth, chain, exitCode, durationMs, modelId, sessionId } = result;
       writeArtifact(options["log-file"], JSON.stringify({
-        event: "complete", time: new Date().toISOString(), command, target, depth,
+        event: "complete", dispatchId: result.dispatchId, time: new Date().toISOString(), command, target, depth,
         chain, exitCode, durationMs, modelId, sessionId,
       }) + "\n", true);
     } catch (error) {
@@ -251,6 +296,7 @@ if (!options?.help && argv.length > 0) {
       result.error = `Could not write the operational log (${error.code ?? "IO"}).`;
     }
   }
+  observation?.finish();
   printResult(result, options?.json ?? argv.includes("--json"));
   process.exitCode = result.exitCode;
 }

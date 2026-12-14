@@ -21,38 +21,78 @@ const codexModel = "gpt-6.2-sol";
 const uuid = /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i;
 
 const agyDocs = "https://antigravity.google/docs/cli/headless/";
-const missingAgy = "Official agy CLI unavailable. Install it via Google's Getting Started guide and sign in once; then run doctor. "
+const missingAgy = "Official agy CLI unavailable. Check AGENT_TRIO_AGY_EXE or install it via Google's Getting Started guide and sign in once; then run doctor. "
   + "Desktop agy-node.cmd is a Node launcher. ConversationService exposes creation and run state, with no documented final-response retrieval. "
   + `Headless CLI: ${agyDocs}`;
 
 function isFile(file) {
-  return statSync(file, { throwIfNoEntry: false })?.isFile() ?? false;
+  try { return statSync(file, { throwIfNoEntry: false })?.isFile() ?? false; }
+  catch { return false; }
 }
 
 function directories(root) {
-  return existsSync(root) ? readdirSync(root, { withFileTypes: true }).filter((item) => item.isDirectory()) : [];
+  try { return readdirSync(root, { withFileTypes: true }).filter((item) => item.isDirectory()); }
+  catch { return []; }
+}
+
+function searchDirectories() {
+  // Never interpret a relative PATH entry as a trusted client in the project.
+  return [...new Set((process.env.PATH ?? "").split(path.delimiter)
+    .map(value => value.trim().replace(/^"|"$/g, ""))
+    .filter(value => path.isAbsolute(value)))];
 }
 
 function findOnPath(name, suffixes = windows ? [".exe"] : [""]) {
-  for (const directory of (process.env.PATH ?? "").split(path.delimiter)) {
-    if (!directory) continue;
+  for (const directory of searchDirectories()) {
     for (const suffix of suffixes) {
-      const candidate = path.resolve(directory.replace(/^"|"$/g, ""), name + suffix);
+      const candidate = path.join(directory, name + suffix);
       if (isFile(candidate)) return candidate;
     }
   }
   return null;
 }
 
+// Recognize the native binary shipped with the official npm package. Do not
+// execute .cmd or .ps1 files or pass task arguments through the command shell.
+export function findWindowsNpmCodex(roots, arch=process.arch) {
+  const platform = arch === "x64" ? "x86_64" : arch === "arm64" ? "aarch64" : null;
+  if (!platform) return null;
+  const triple = platform + "-pc-windows-msvc";
+  const suffix = path.join("vendor", triple, "codex", "codex.exe");
+  for (const root of roots) {
+    if (!path.isAbsolute(root) || !isFile(path.join(root, "codex.cmd"))) continue;
+    const scope = path.join(root, "node_modules", "@openai");
+    const cli = path.join(scope, "codex");
+    const optional = "codex-win32-" + arch;
+    for (const pkg of [path.join(cli, "node_modules", "@openai", optional), path.join(scope, optional), cli]) {
+      const file = path.join(pkg, suffix);
+      if (isFile(file)) return file;
+    }
+  }
+  return null;
+}
+
+// If an operator pins a client, a bad path must not silently switch clients.
+function pinned(name) {
+  const file = process.env[name]?.trim();
+  if (!file) return undefined;
+  return path.isAbsolute(file) && (!windows || /\.exe$/i.test(file)) && isFile(file) ? file : null;
+}
+
 function codexBinary() {
+  const selected = pinned("AGENT_TRIO_CODEX_EXE");
+  if (selected !== undefined) return selected;
   const root = path.join(localAppData, "OpenAI", "Codex", "bin");
   const candidates = [path.join(root, "codex.exe"),
     ...directories(root).map((directory) => path.join(root, directory.name, "codex.exe"))];
   return candidates.filter(isFile).sort((left, right) => statSync(right).mtimeMs - statSync(left).mtimeMs)[0]
-    ?? findOnPath("codex");
+    ?? findOnPath("codex")
+    ?? (windows ? findWindowsNpmCodex(searchDirectories()) : null);
 }
 
 function agyBinary() {
+  const selected = pinned("AGENT_TRIO_AGY_EXE");
+  if (selected !== undefined) return selected;
   const candidates = windows ? [
     path.join(localAppData, "agy", "bin", "agy.exe"),
     path.join(localAppData, "Programs", "antigravity", "agy.exe"),
@@ -105,7 +145,32 @@ function stopChild(child) {
   child.kill("SIGKILL");
 }
 
-function runProcess(binary, args, { cwd, env, input, onLine, timeout = 15 } = {}) {
+// Coarse public event types only. Never forward message contents to observers.
+function activityOf(event, target) {
+  if (target === "codex") {
+    if (event.type === "thread.started") return "session";
+    if (event.type === "turn.started") return "processing";
+    if (!["item.started","item.completed"].includes(event.type)) return;
+    switch (event.item?.type) {
+      case "agent_message": return "reply";
+      case "command_execution": return "command";
+      case "file_change": return "files";
+      case "web_search": return "search";
+      case "mcp_tool_call":
+      case "tool": return "tool";
+    }
+  } else {
+    switch (event.event) {
+      case "init": return "session";
+      case "tool_call":
+      case "tool_result": return "tool";
+      case "message": return "processing";
+      case "result": return event.result?.status === "SUCCESS" ? "reply" : undefined;
+    }
+  }
+}
+
+function runProcess(binary, args, { cwd, env, input, onLine, onEvent, timeout = 15, watch } = {}) {
   return new Promise((resolve) => {
     let stdout = "";
     let stderr = "";
@@ -119,22 +184,58 @@ function runProcess(binary, args, { cwd, env, input, onLine, timeout = 15 } = {}
       stopReason = reason;
       stopChild(child);
     };
+    let unwatch = child.pid && watch?.(() => {
+      if (child.exitCode === null && child.signalCode === null) cancel("cancelled");
+    });
     const interrupt = () => cancel("interrupted");
     const timer = setTimeout(() => cancel("timed out"), timeout * 1000);
     process.on("SIGINT", interrupt);
     process.on("SIGTERM", interrupt);
     child.on("error", (error) => { spawnError = error.code ?? "spawn failed"; });
     child.stdin.on("error", () => {}); // The backend can exit before consuming stdin.
-    child.stdout.setEncoding("utf8").on("data", (chunk) => { stdout += chunk; });
-    child.stderr.setEncoding("utf8").on("data", (chunk) => { stderr += chunk; });
-    if (onLine) {
-      createInterface({ input: child.stdout, crlfDelay: Infinity })
-        .on("line", (line) => onLine(line, child.stdin));
+    // Agent streams can contain every tool result and incremental token. Keep
+    // only the few final events we need. Never retain the full NDJSON transcript.
+    child.stderr.setEncoding("utf8").on("data", (chunk) => {
+      stderr = (stderr + chunk).slice(-65536);
+    });
+    child.stdout.on("error", () => cancel("output unavailable"));
+    child.stderr.on("error", () => {});
+    if (onLine || onEvent) {
+      const lines = createInterface({ input: child.stdout, crlfDelay: Infinity });
+      lines.on("error", () => cancel("output unavailable"));
+      lines.on("line", line => {
+        if (onLine) onLine(line, child.stdin);
+        if (onEvent) {
+          const event = parseJson(line);
+          if (event && typeof event === "object") onEvent(event);
+        }
+      });
+    } else {
+      child.stdout.setEncoding("utf8").on("data", chunk => { stdout += chunk; });
     }
-    child.once("close", (code) => {
+    // A client may start a worker that inherits one of its output handles.
+    // The actual process can exit well before Node emits "close". Stop the
+    // turn deadline at exit, then allow buffered output to drain for a short,
+    // bounded interval. Never act on the exited process's PID again.
+    let releasePipes;
+    child.once("exit", () => {
       clearTimeout(timer);
+      unwatch?.();
+      unwatch = null;
+      releasePipes = setTimeout(() => {
+        child.stdout.destroy();
+        child.stderr.destroy();
+      }, 1000);
+      releasePipes.unref();
+    });
+    child.once("close", (code) => {
+      unwatch?.();
+      clearTimeout(timer);
+      clearTimeout(releasePipes);
       process.removeListener("SIGINT", interrupt);
       process.removeListener("SIGTERM", interrupt);
+      // A normal exit that beat the stop request still owns the result.
+      if (code === 0 && stopReason === "cancelled") stopReason = null;
       resolve({ code, stdout, stderr, stopReason, spawnError });
     });
     if (onLine) child.stdin.write(input, "utf8");
@@ -146,31 +247,32 @@ function backendFailure(name, run, extra = {}) {
   const { code, stopReason, spawnError, stderr } = run;
   const { diagnostic: backendMessage, ...metadata } = extra;
   const details = { ...metadata, backendExitCode: code ?? null };
-  if (stopReason) return failure(`${name} ${stopReason}.`, 1, details);
-  if (spawnError) return failure(`${name} could not start (${spawnError}).`, 1, details);
+  if (stopReason === "cancelled" && code !== 0) {
+    return failure("Local dispatch cancelled.", 6, { ...details, cancelled: true });
+  }
+  if (stopReason) return failure(`${name} ${stopReason}.`, 1,
+    { ...details, failureKind: stopReason === "timed out" ? "timeout" : "interrupted" });
+  if (spawnError) return failure(`${name} could not start (${spawnError}).`, 1, { ...details, failureKind: "launch" });
   const diagnostic = `${stderr}\n${backendMessage ?? ""}`;
   if ((code === 2 && /lock|active|in use/i.test(diagnostic))
       || /(?:session|conversation|thread).{0,140}(?:currently locked|already active|already open|locked by|writer lock)/i.test(diagnostic)) {
     return failure(`${name} session is active or locked. Retry after its owner closes it.`, 2, details);
   }
   const reasons = [
-    [/\b429\b|rate.limit|usage.limit|quota.exceeded/i, "rate limit or quota reached"],
-    [/\b401\b|\b403\b|not logged in|authentication required|unauthorized|invalid api key/i, "authentication or access required"],
-    [/\b1113\b|insufficient (?:balance|credits)/i, "provider balance is insufficient"],
-    [/failed to refresh|failed to connect|timed out|timeout|network error|transport error|reconnecting/i, "network or transport failure"],
-    [/unknown (?:provider|model)|invalid model selection|model .+ not found/i, "provider or model unavailable; check list-models"],
-    [/error loading config|invalid (?:type|value).*config|failed to parse config/i, "invalid backend configuration"],
+    [/\b429\b|rate.limit|usage.limit|quota.exceeded/i, "rate limit or quota reached", "limit"],
+    [/\b401\b|\b403\b|not logged in|authentication required|unauthorized|invalid api key/i, "authentication or access required", "auth"],
+    [/\b1113\b|insufficient (?:balance|credits)/i, "provider balance is insufficient", "balance"],
+    [/turn timed out|deadline exceeded/i, "turn timed out", "timeout"],
+    [/failed to refresh|failed to connect|timed out|timeout|network error|transport error|reconnecting/i, "network or transport failure", "network"],
+    [/unknown (?:provider|model)|invalid model selection|model .+ not found/i, "provider or model unavailable; check list-models", "model"],
+    [/error loading config|invalid (?:type|value).*config|failed to parse config/i, "invalid backend configuration", "config"],
   ];
-  const reason = reasons.find(([pattern]) => pattern.test(diagnostic))?.[1];
-  return failure(`${name} failed${code === null ? "" : ` (backend exit ${code})`}${reason ? `: ${reason}` : ""}.`, 1, details);
+  const [,reason,failureKind] = reasons.find(([pattern]) => pattern.test(diagnostic)) ?? [];
+  return failure(`${name} failed${code === null ? "" : ` (backend exit ${code})`}${reason ? `: ${reason}` : ""}.`, 1, { ...details, failureKind });
 }
 
 function parseJson(text) {
   try { return JSON.parse(text.trim()); } catch { return null; }
-}
-
-function parseLines(text) {
-  return text.split(/\r?\n/).map(parseJson).filter(Boolean);
 }
 
 async function codexQuery(method, params, cwd) {
@@ -278,7 +380,7 @@ const httpsProvider = [
 async function runCodex(context) {
   const { command, options, timeout, limit, env, started } = context;
   const binary = codexBinary();
-  if (!binary) return failure("Codex CLI not found under the desktop versioned bin directory or on PATH.", 3);
+  if (!binary) return failure("Codex CLI not found. Check AGENT_TRIO_CODEX_EXE, the desktop installation or PATH.", 3);
   if (command === "list-models") {
     const provider = choose(options.provider, ["openai-https", "openai"], "provider") ?? "openai-https";
     const run = await runProcess(binary, ["debug", "models", "--bundled"]);
@@ -317,7 +419,11 @@ async function runCodex(context) {
   const reasoning = choose(options.reasoning?.toLowerCase(),
     ["low", "medium", "high", "xhigh", "ultra", "persistent", "max"], "reasoning") ?? "high";
   const serviceTier = choose(options["service-tier"], ["default", "fast"], "service-tier");
-  choose(options["permission-mode"], ["full-access"], "permission-mode");
+  // Preserve the original CLI contract when the caller omits the mode.
+  // The dashboard always specifies a mode and defaults to read-only.
+  const permissionMode = choose(options["permission-mode"],
+    command === "resume" ? ["full-access"] : ["read-only", "workspace-write", "full-access"],
+    "permission-mode") ?? "full-access";
   const sessionId = options["session-id"];
   let cwd = context.cwd;
   if (command === "resume") {
@@ -333,7 +439,10 @@ async function runCodex(context) {
   const prompt = await context.readPrompt();
   const args = ["exec"];
   if (sessionId) args.push("resume", "--all");
-  args.push("--json", "--skip-git-repo-check", "--dangerously-bypass-approvals-and-sandbox", "-m", model);
+  args.push("--json", "--skip-git-repo-check");
+  if (permissionMode === "full-access") args.push("--dangerously-bypass-approvals-and-sandbox");
+  else args.push("--sandbox", permissionMode);
+  args.push("-m", model);
   const configs = [
     `model_reasoning_effort=${reasoning}`,
     ...(providerId === "openai-https" ? httpsProvider : [`model_provider=${JSON.stringify(providerId)}`]),
@@ -345,17 +454,22 @@ async function runCodex(context) {
   if (options["no-system-proxy-fallback"]) args.push("--disable", "system_proxy_fallback");
   if (sessionId) args.push(sessionId);
   args.push("-");
-  const run = await runProcess(binary, args, { cwd, env, timeout, input: prompt });
-  const events = parseLines(run.stdout);
-  const id = events.find((event) => event.type === "thread.started")?.thread_id ?? sessionId;
-  const response = events.filter((event) => event.type === "item.completed" && event.item?.type === "agent_message")
-    .at(-1)?.item?.text;
-  const completed = events.filter((event) => event.type === "turn.completed").at(-1);
+  let threadId, response, completed, diagnostic;
+  const run = await runProcess(binary, args, {
+    cwd, env, timeout, input: prompt, watch: context.watch,
+    onEvent(event) {
+      context.activity?.(activityOf(event, "codex"));
+      if (event.type === "thread.started") threadId ??= event.thread_id;
+      if (event.type === "item.completed" && event.item?.type === "agent_message") response = event.item.text;
+      if (event.type === "turn.completed") completed = event;
+      if (event.type === "error" || event.type === "turn.failed") diagnostic = event.message ?? event.error?.message;
+    },
+  });
+  const id = threadId ?? sessionId;
   const details = { sessionId: id, cwd, providerId, requestedModel: model,
-    requestedReasoning: reasoning, serviceTier: serviceTier ?? null, permissionMode: "full-access" };
-  if (run.code !== 0 || run.stopReason || !completed || !response?.trim()) {
-    const diagnostic = events.findLast((event) => event.type === "error" || event.type === "turn.failed");
-    return backendFailure("Codex", run, { ...details, diagnostic: diagnostic?.message ?? diagnostic?.error?.message });
+    requestedReasoning: reasoning, serviceTier: serviceTier ?? null, permissionMode };
+  if (run.code !== 0 || run.stopReason || !completed || typeof response !== "string" || !response.trim()) {
+    return backendFailure("Codex", run, { ...details, diagnostic });
   }
   let metadata = {};
   try { metadata = await codexTurnMetadata(id, started); } catch {}
@@ -412,7 +526,7 @@ async function runZCode(context) {
   }
   const prompt = await context.readPrompt();
   args.push("--prompt-stdin", "--timeout", String(timeout));
-  const run = await zcodeCommand(args, { env, input: prompt, timeout: timeout + 10 });
+  const run = await zcodeCommand(args, { env, input: prompt, timeout: timeout + 10, watch: context.watch });
   const reply = parseJson(run.stdout);
   const usage = reply?.usage;
   const details = {
@@ -425,7 +539,7 @@ async function runZCode(context) {
       reasoningTokens: usage.reasoningTokens, cacheReadTokens: usage.cacheReadTokens,
     } : null,
   };
-  if (run.code !== 0 || run.stopReason || !reply?.ok || !reply.response?.trim()) {
+  if (run.code !== 0 || run.stopReason || !reply?.ok || typeof reply.response !== "string" || !reply.response.trim()) {
     return backendFailure("ZCode", run, { ...details, diagnostic: reply?.error });
   }
   return success({ ...details, backendExitCode: run.code, response: reply.response });
@@ -455,16 +569,21 @@ async function runGemini(context) {
   }
   const prompt = await context.readPrompt();
   const input = JSON.stringify({ event: "user", message: { content: prompt } }) + "\n";
-  const run = await runProcess(binary, args, { cwd, env, input, timeout: timeout + 10 });
-  const events = parseLines(run.stdout);
-  const reply = events.findLast((event) => event.event === "result")?.result;
-  const init = events.find((event) => event.event === "init")?.init;
+  let init, reply;
+  const run = await runProcess(binary, args, {
+    cwd, env, input, timeout: timeout + 10, watch: context.watch,
+    onEvent(event) {
+      context.activity?.(activityOf(event, "gemini"));
+      if (event.event === "init") init ??= event.init;
+      if (event.event === "result") reply = event.result;
+    },
+  });
   const details = {
     backend: "agy", cwd, sessionId: reply?.conversation_id ?? options["session-id"],
     requestedModel: options.model ?? null, modelId: init?.model ?? null,
     permissionMode: init?.permission_mode ?? mode ?? null, usage: reply?.usage ?? null,
   };
-  if (run.code !== 0 || run.stopReason || reply?.status !== "SUCCESS" || !reply.response?.trim()) {
+  if (run.code !== 0 || run.stopReason || reply?.status !== "SUCCESS" || typeof reply.response !== "string" || !reply.response.trim()) {
     return backendFailure("Antigravity CLI", run, { ...details, diagnostic: reply?.error });
   }
   return success({ ...details, backendExitCode: run.code, response: reply.response });
@@ -472,7 +591,7 @@ async function runGemini(context) {
 
 async function doctorCodex() {
   const binary = codexBinary();
-  if (!binary) return { ready: false, status: "missing", detail: "No Codex executable found." };
+  if (!binary) return { ready: false, status: "missing", detail: "No Codex executable found. Check AGENT_TRIO_CODEX_EXE or PATH." };
   const [version, login] = await Promise.all([
     runProcess(binary, ["--version"]), runProcess(binary, ["login", "status"]),
   ]);

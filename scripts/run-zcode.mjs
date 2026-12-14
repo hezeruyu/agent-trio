@@ -466,13 +466,34 @@ function buildAttachments(attachPaths) {
   });
 }
 
+function currentUsage(file, sessionId, since) {
+  if (!fs.existsSync(file)) return null;
+  let db;
+  try {
+    db = openDbReadOnly(file);
+    const row = db.prepare(`
+      SELECT provider_id AS providerId, model_id AS modelId, variant AS reasoningLevel,
+             mode, status, duration_ms AS durationMs, input_tokens AS inputTokens,
+             output_tokens AS outputTokens, reasoning_tokens AS reasoningTokens,
+             cache_read_input_tokens AS cacheReadTokens, error_message AS errorMessage
+        FROM model_usage
+       WHERE session_id = ? AND started_at >= ? AND started_at <= ?
+       ORDER BY started_at DESC LIMIT 1
+    `).get(sessionId, since, Date.now());
+    return row ?? null;
+  } catch {
+    return null;
+  } finally {
+    db?.close();
+  }
+}
+
 function extractAssistantReply(messages, minIndex = 0) {
   if (!Array.isArray(messages) || messages.length === 0) {
     return { text: "", error: null };
   }
   const slice = messages.slice(Math.max(0, minIndex));
-  const assistants = slice.filter((m) => m?.info?.role === "assistant");
-  const candidates = assistants.length > 0 ? assistants : messages.filter((m) => m?.info?.role === "assistant");
+  const candidates = slice.filter((m) => m?.info?.role === "assistant");
   if (candidates.length === 0) return { text: "", error: null };
 
   const last = candidates[candidates.length - 1];
@@ -635,7 +656,7 @@ async function runProtocolSession(paths, mode, args) {
 
   let nextId = 1;
   const pending = new Map();
-  let activeSessionId = sessionId || null;
+  let activeSessionId = null;
   let turnWaiter = null;
 
   const rl = readline.createInterface({ input: child.stdout, crlfDelay: Infinity });
@@ -648,6 +669,7 @@ async function runProtocolSession(paths, mode, args) {
     } catch {
       return;
     }
+    if (!msg || typeof msg !== "object" || Array.isArray(msg)) return;
     if ("id" in msg && ("result" in msg || "error" in msg)) {
       const p = pending.get(msg.id);
       if (p) {
@@ -713,31 +735,52 @@ async function runProtocolSession(paths, mode, args) {
 
   child.stderr.resume();
 
-  const childExitPromise = new Promise((resolve) => {
-    child.once("exit", (code, signal) => resolve({ code, signal }));
-  });
-
-  child.once("exit", (code, signal) => {
-    for (const [, p] of pending) {
-      p.reject(
-        new Error(
-          `app-server exited prematurely (code=${code}, signal=${signal})`
-        )
-      );
-    }
+  // One deadline covers opening or resuming the session, configuration, send
+  // and final read. An error before the first RPC must settle every waiter too.
+  let failure = null;
+  let sent = false;
+  function failPending(error) {
+    failure ??= error;
+    for (const waiter of pending.values()) waiter.reject(failure);
     pending.clear();
-    if (turnWaiter) {
-      const w = turnWaiter;
-      turnWaiter = null;
-      w.reject(
-        new Error(
-          `app-server exited while waiting for turn completion (code=${code})`
-        )
-      );
-    }
+    turnWaiter?.reject(failure);
+    turnWaiter = null;
+  }
+  // Descendants may inherit stderr even after the app-server has exited.
+  // Drain buffered RPC output briefly, then release our side of both handles.
+  const releasePipes = () => {
+    child.stdout.destroy();
+    child.stderr.destroy();
+  };
+  const childExitPromise = new Promise((resolve) => {
+    let drain;
+    child.once("exit", () => { drain = setTimeout(releasePipes, 1000).unref(); });
+    child.once("close", (code, signal) => {
+      clearTimeout(drain);
+      failPending(new Error(`app-server exited prematurely (code=${code}, signal=${signal})`));
+      resolve();
+    });
   });
+  child.once("error", (err) => failPending(new Error(`app-server failed to start (${err.code ?? "error"})`)));
+  child.stdin.on("error", () => failPending(new Error("app-server exited or stopped accepting input.")));
+  child.stdout.on("error", () => failPending(new Error("app-server output unavailable.")));
+  rl.on("error", () => failPending(new Error("app-server stream closed.")));
+  const deadline = setTimeout(() => {
+    if (sent && activeSessionId && child.stdin.writable) {
+      // Best effort only. Never await a stop response from a stalled backend.
+      try {
+        child.stdin.write(JSON.stringify({ id: nextId++, method: "session/stop",
+          params: { sessionId: activeSessionId } }) + "\n");
+      } catch {}
+    }
+    failPending(new Error(`Turn timed out after ${timeoutMs / 1000}s.`));
+  }, timeoutMs);
+  function after(ms, value) {
+    return new Promise(resolve => { setTimeout(resolve, ms, value).unref(); });
+  }
 
   function rpc(method, params) {
+    if (failure) return Promise.reject(failure);
     return new Promise((resolve, reject) => {
       const id = nextId++;
       const payload = JSON.stringify({ id, method, params });
@@ -824,11 +867,14 @@ async function runProtocolSession(paths, mode, args) {
         ...(reasoningLevel ? { thoughtLevel: reasoningLevel } : {}),
         ...(toolDenylist.length ? { toolDenylist } : {}),
       };
-      const snap = await rpc("session/resume", resumeParams);
+      const resumed = await rpc("session/resume", resumeParams);
+      const snap = resumed?.value ?? resumed;
       activeSessionId = sessionId;
-      initialMessageCount = Array.isArray(snap?.messages)
-        ? snap.messages.length
-        : 0;
+      // Establish the history boundary before dispatch, even on a minimal resume reply.
+      const before = Array.isArray(snap?.messages) ? snap : await rpc("session/read", { sessionId });
+      const history = (before?.value ?? before)?.messages;
+      if (!Array.isArray(history)) throw new Error("Cannot establish ZCode message history.");
+      initialMessageCount = history.length;
 
       if (modelObj) {
         await rpc("session/setModel", { sessionId, model: modelObj });
@@ -839,27 +885,9 @@ async function runProtocolSession(paths, mode, args) {
       await syncThoughtLevel(snap);
     }
 
-    // Arm turn-completion waiter BEFORE calling session/send to prevent race conditions.
+    // A notification can arrive before the send acknowledgement.
     const turnPromise = new Promise((resolve, reject) => {
-      const timer = setTimeout(async () => {
-        if (turnWaiter) {
-          turnWaiter = null;
-          try {
-            await rpc("session/stop", { sessionId });
-          } catch {}
-          reject(new Error(`Turn timed out after ${timeoutMs / 1000}s.`));
-        }
-      }, timeoutMs);
-      turnWaiter = {
-        resolve: (val) => {
-          clearTimeout(timer);
-          resolve(val);
-        },
-        reject: (err) => {
-          clearTimeout(timer);
-          reject(err);
-        },
-      };
+      turnWaiter = { resolve, reject };
     });
 
     const sendParams = {
@@ -869,10 +897,12 @@ async function runProtocolSession(paths, mode, args) {
       ...(attachments ? { attachments } : {}),
       ...(toolDenylist.length ? { toolDenylist } : {}),
     };
-    await rpc("session/send", sendParams);
-
-    const turnOutcome = await turnPromise;
-    const snapAfter = await rpc("session/read", { sessionId });
+    const sentAt = Date.now();
+    sent = true;
+    const [turnOutcome] = await Promise.all([turnPromise, rpc("session/send", sendParams)]);
+    sent = false;
+    const read = await rpc("session/read", { sessionId });
+    const snapAfter = read?.value ?? read;
     const extracted = extractAssistantReply(
       snapAfter?.messages,
       initialMessageCount
@@ -880,45 +910,26 @@ async function runProtocolSession(paths, mode, args) {
     responseText = extracted.text;
     errorText = extracted.error;
 
-    if (fs.existsSync(paths.dbPath)) {
-      const db = openDbReadOnly(paths.dbPath);
-      try {
-        const u = db
-          .prepare(
-            "SELECT provider_id, model_id, variant, mode, status, duration_ms, input_tokens, output_tokens, reasoning_tokens, cache_read_input_tokens, error_message FROM model_usage WHERE session_id = ? ORDER BY started_at DESC LIMIT 1"
-          )
-          .get(sessionId);
-        if (u) {
-          usageInfo = {
-            providerId: u.provider_id,
-            modelId: u.model_id,
-            reasoningLevel: u.variant,
-            mode: u.mode,
-            status: u.status,
-            durationMs: u.duration_ms,
-            inputTokens: u.input_tokens,
-            outputTokens: u.output_tokens,
-            reasoningTokens: u.reasoning_tokens,
-            cacheReadTokens: u.cache_read_input_tokens,
-            errorMessage: u.error_message,
-          };
-          if (!errorText && u.error_message) errorText = u.error_message;
-        }
-      } finally {
-        db.close();
-      }
-    }
+    // The client can finish before it commits metrics. A stale error from a
+    // previous turn or a schema change must not turn this reply into a failure.
+    usageInfo = currentUsage(paths.dbPath, sessionId, sentAt);
+    if (!errorText && turnOutcome?.reason === "prompt_failed") errorText = usageInfo?.errorMessage ?? null;
 
+    if (turnOutcome?.reason === "prompt_completed" && !responseText && !errorText) {
+      errorText = "No new assistant text for this turn.";
+    }
     finalOk = turnOutcome?.reason === "prompt_completed" && !errorText;
     if (!finalOk && !errorText) {
       errorText = `Turn ended with reason: ${turnOutcome?.reason || "unknown"}`;
     }
   } finally {
-    if (activeSessionId) {
+    clearTimeout(deadline);
+    turnWaiter = null;
+    if (!failure && activeSessionId && child.exitCode === null && child.signalCode === null) {
       try {
         await Promise.race([
           rpc("session/close", { sessionId: activeSessionId }),
-          new Promise((r) => setTimeout(r, 2000)),
+          after(2000),
         ]);
       } catch {}
     }
@@ -928,12 +939,13 @@ async function runProtocolSession(paths, mode, args) {
     rl.close();
     const exited = await Promise.race([
       childExitPromise.then(() => true),
-      new Promise((r) => setTimeout(() => r(false), 3000)),
+      after(failure ? 1000 : 3000, false),
     ]);
     if (!exited) {
-      try {
-        child.kill("SIGKILL");
-      } catch {}
+      if (child.exitCode === null && child.signalCode === null) {
+        try { child.kill("SIGKILL"); } catch {}
+      }
+      releasePipes();
     }
   }
 
@@ -975,7 +987,7 @@ async function main() {
   const argv = process.argv.slice(2);
   if (argv.length === 0 || argv[0] === "-h" || argv[0] === "--help") {
     printHelp();
-    process.exit(0);
+    return;
   }
   const cmd = argv[0];
   const rest = argv.slice(1);
@@ -994,10 +1006,10 @@ async function main() {
       printHelp();
       code = 1;
     }
-    process.exit(code);
+    process.exitCode = code;
   } catch (err) {
     console.error(err instanceof Error ? err.message : String(err));
-    process.exit(1);
+    process.exitCode = 1;
   }
 }
 

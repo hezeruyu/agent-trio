@@ -1,0 +1,299 @@
+// Windows installer, run with Node.js 24. Only the selected host is touched.
+// Old installations are renamed outside skills/, never recursively deleted.
+import { createHash, randomUUID } from 'node:crypto';
+import { lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, rmdirSync, unlinkSync, writeFileSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { join, resolve } from 'node:path';
+import { createInterface } from 'node:readline/promises';
+import { fileURLToPath } from 'node:url';
+import { parseArgs } from 'node:util';
+
+export const hosts = {
+  codex: ['.codex'],
+  zcode: ['.zcode'],
+  gemini: ['.gemini', 'config'],
+};
+const source = resolve(import.meta.dirname, '..');
+const marker = '.agent-trio-install.json';
+const files = ['SKILL.md', 'scripts/trio.mjs', 'scripts/monitor.mjs', 'scripts/profile.mjs', 'scripts/metrics.mjs',
+  'scripts/backends.mjs', 'scripts/run-zcode.mjs'];
+const stat = name => lstatSync(name, {throwIfNoEntry:false});
+const digest = bytes => createHash('sha256').update(bytes).digest('hex');
+const isVersion = value => /^\d{13}-[0-9a-f-]{36}$/.test(value);
+const encode = obj => JSON.stringify(obj, null, 2) + '\n';
+
+function folder(path) {
+  const info = stat(path);
+  if (!info) return false;
+  if (!info.isDirectory() || info.isSymbolicLink()) throw Error('需要普通目录，检测到链接或文件 ' + path);
+  return true;
+}
+
+function regular(path) {
+  const info = stat(path);
+  if (!info) return false;
+  if (!info.isFile() || info.isSymbolicLink()) throw Error('无法安全读取文件 ' + path);
+  return true;
+}
+
+function fingerprint(path, strict=false) {
+  if (!folder(path)) return null;
+  const hashes = {};
+  const scripts = folder(join(path,'scripts'));
+  for (const name of files) {
+    const file = join(path,name);
+    if ((name === 'SKILL.md' || scripts) && regular(file)) hashes[name] = digest(readFileSync(file));
+    else if (strict) throw Error('安装包缺少文件 ' + name);
+  }
+  return digest(JSON.stringify(hashes));
+}
+
+function inspect(target) {
+  const version = fingerprint(target);
+  if (!version) return {state:'missing',version:null};
+  const definition = join(target,'SKILL.md');
+  const recognized = regular(definition) && /^name:\s*agent-trio\s*$/m.test(readFileSync(definition,'utf8'));
+  if (!recognized) return {state:'unknown',version};
+  let metadata;
+  if (regular(join(target,marker))) {
+    try { metadata = JSON.parse(readFileSync(join(target,marker),'utf8')); } catch {}
+  }
+  const extras = readdirSync(target).filter(n=>!['SKILL.md','scripts',marker].includes(n));
+  if (folder(join(target,'scripts'))) {
+    extras.push(...readdirSync(join(target,'scripts')).filter(n=>!files.includes('scripts/'+n)));
+  }
+  const state = !metadata ? 'manual' : (metadata.version !== version || extras.length) ? 'modified' : 'installed';
+  return {state,version,extraCount:extras.length};
+}
+
+// A PID check can only prove absence. Access denied and recycled PIDs
+// conservatively keep the operation locked.
+function ownerGone(pid) {
+  try { process.kill(pid,0); }
+  catch(e) { return e.code==='ESRCH'; }
+  return false;
+}
+function readRecord(path) {
+  if (!regular(path)) return null;
+  try { return JSON.parse(readFileSync(path,'utf8')); } catch { return null; }
+}
+const writeRecord=(path,value)=>writeFileSync(path,encode(value),{flag:'wx',flush:true});
+function abandoned(lock,host) {
+  if (!folder(lock)) return null;
+  const owner=readRecord(join(lock,'owner.json'));
+  if (!owner || owner.host!==host || !Number.isInteger(owner.pid) || owner.pid<=0 || owner.pid>2147483647 ||
+      !isVersion(owner.token) || !ownerGone(owner.pid)) return null;
+  return owner;
+}
+
+export function createInstaller({home=homedir(), bundle=source, move=renameSync}={}) {
+  const bundleVersion = () => fingerprint(bundle, true);
+  function locations(host) {
+    if (!Object.hasOwn(hosts,host)) throw Error('未知宿主');
+    let base = resolve(home);
+    for (const part of hosts[host]) {
+      base = join(base,part);
+      folder(base);
+    }
+    const root = join(base,'skills');
+    const archive = join(base,'agent-trio-versions');
+    folder(root);
+    folder(archive);
+    return {root, archive, target:join(root,'agent-trio'), lock:join(archive,'operation.lock')};
+  }
+  function status(host) {
+    const paths = locations(host);
+    const backups = folder(paths.archive) ? readdirSync(paths.archive).filter(id => {
+      if (!isVersion(id)) return false;
+      const path = join(paths.archive,id);
+      return folder(path) && folder(join(path,'previous'));
+    }).sort().reverse() : [];
+    const busy=Boolean(stat(paths.lock));
+    return {host,...paths,...inspect(paths.target),backups,busy,recoverable:busy && Boolean(abandoned(paths.lock,host))};
+  }
+  function verifiedPrevious(host,archive,id) {
+    const transaction=join(archive,id);
+    if (!folder(transaction)) throw Error('找不到备份目录');
+    const record=readRecord(join(transaction,'action.json'));
+    const previous=join(transaction,'previous');
+    const old=inspect(previous);
+    if (!record || record.id!==id || record.host!==host || record.old!==true ||
+        !old.version || old.version!==record.previousVersion || old.state==='unknown') {
+      throw Error('旧版文件不完整或有变化，已保留备份');
+    }
+    return previous;
+  }
+  function recover(host) {
+    const {archive,lock,target,root}=locations(host);
+    if (!folder(lock)) return {state:'unchanged'};
+    const owner=abandoned(lock,host);
+    if (!owner) throw Error('安装器可能仍在运行或锁信息不完整，已保留原状');
+    // Claim recovery under the existing lock. Never remove a live owner's files.
+    const claim=join(lock,'recovering');
+    try { mkdirSync(claim); } catch { throw Error('已有恢复操作，请先检查操作锁'); }
+    let retired=false;
+    try {
+      if(abandoned(lock,host)?.token!==owner.token) throw Error('操作锁已改变，请重新检查');
+      const transfer=join(lock,'transfer.json');
+      let restored=false;
+      if (regular(transfer)) {
+        const record=readRecord(transfer);
+        if (!record || record.host!==host || !isVersion(record.id) || record.token!==owner.token) {
+          throw Error('恢复信息不完整，请保留备份并手动检查');
+        }
+        const transaction=join(archive,record.id);
+        if(!folder(transaction)) throw Error('找不到本次操作的备份目录');
+        const saved=readRecord(join(transaction,'action.json'));
+        if(JSON.stringify(saved)!==JSON.stringify(record)) throw Error('备份与恢复信息不一致');
+        if (record.old && !folder(target)) {
+          const previous=verifiedPrevious(host,archive,record.id);
+          mkdirSync(root,{recursive:true});
+          move(previous,target);
+          restored=true;
+        }
+      }
+      // If the new directory is already in place, leave it alone, including
+      // any edits made after the interruption. Preserve the incident record.
+      const log=join(archive,'recovered-'+owner.token);
+      renameSync(lock,log);
+      retired=true;
+      return {state:restored?'recovered':'unlocked',target,log};
+    } finally {
+      if (!retired) rmdirSync(claim);
+    }
+  }
+
+  function change(host, action, {archiveLocal=false, backup, expected}={}) {
+    if (action==='recover') return recover(host);
+    if (!['install','uninstall','restore'].includes(action)) throw Error('未知操作');
+    const paths = locations(host);
+    const {target,archive,root,lock} = paths;
+    mkdirSync(archive,{recursive:true});
+    try { mkdirSync(lock); } catch { throw Error('操作已锁定，请先检查是否有未完成安装 ' + lock); }
+    const token=Date.now()+'-'+randomUUID();
+    const owner=join(lock,'owner.json');
+    const transfer=join(lock,'transfer.json');
+    let keepForRecovery=false;
+    try {
+      writeRecord(owner,{host,token,pid:process.pid});
+      const info = status(host);
+      if (expected && (expected.state!==info.state || expected.version!==info.version)) {
+        throw Error('目标已改变，请重新检查后再操作');
+      }
+      if (info.state === 'unknown') throw Error('目标不是可识别的 Agent Trio，已保留原目录');
+      if (info.state === 'missing' && action === 'uninstall') return {state:'unchanged'};
+      if (info.state === 'installed' && action === 'install' && info.version === bundleVersion()) {
+        return {state:'unchanged'};
+      }
+      if (['modified','manual'].includes(info.state) && !archiveLocal) {
+        throw Error('现有安装含本地文件或由手动安装。确认归档后可使用 --archive-local');
+      }
+      let candidate, restoreId;
+      if (action==='restore') {
+        restoreId=backup ?? info.backups[0];
+        if (!info.backups.includes(restoreId)) throw Error('没有可用的备份');
+        candidate=verifiedPrevious(host,archive,restoreId);
+      }
+      // Keep the newest backup unambiguous even when the system clock moves back.
+      const last=Number(info.backups[0]?.slice(0,13) || 0);
+      const id=Math.max(Date.now(),last+1)+'-'+randomUUID();
+      const transaction=join(archive,id);
+      const previous=join(transaction,'previous');
+      mkdirSync(root,{recursive:true});
+      mkdirSync(transaction);
+      if (action==='install') {
+        const version=bundleVersion();
+        candidate=join(transaction,'stage');
+        mkdirSync(join(candidate,'scripts'),{recursive:true});
+        for (const name of files) {
+          writeFileSync(join(candidate,name),readFileSync(join(bundle,name)),{flag:'wx'});
+        }
+        if (fingerprint(candidate,true)!==version) throw Error('复制后校验失败，现有安装未变更');
+        writeFileSync(join(candidate,marker), encode({host,version,installedAt:new Date().toISOString()}),{flag:'wx'});
+        if(inspect(candidate).state!=='installed') throw Error('安装包中没有有效的 Agent Trio 技能定义');
+      }
+      const old = info.state!=='missing';
+      const record={action,host,id,token,restoreId,old,previousVersion:info.version};
+      writeRecord(join(transaction,'action.json'),record);
+      writeRecord(transfer,record);
+      if (old) move(target,previous);
+      try {
+        if (candidate) move(candidate,target);
+      } catch (error) {
+        if (old) {
+          try { move(previous,target); }
+          catch {
+            // Both moves failed. Retain the transaction so the next launch
+            // can run the same verified recovery as after a process crash.
+            keepForRecovery=true;
+            throw Error('安装和自动回退均未完成。旧版仍在 '+previous+'。请关闭占用它的程序并重新打开安装器恢复。');
+          }
+        }
+        throw error;
+      }
+      return {state:action==='uninstall'?'archived':action==='restore'?'restored':'installed',
+        target,backup:old?id:null,previous:old?previous:null};
+    } finally {
+      if (!keepForRecovery) {
+        for(const path of [transfer,owner]) if(regular(path)) unlinkSync(path);
+        rmdirSync(lock);
+      }
+    }
+  }
+  return {status,change,bundleVersion};
+}
+
+const labels={missing:'未安装',installed:'由安装器管理',modified:'检测到本地改动',manual:'旧版或手动安装',unknown:'无法识别，保留原状'};
+async function menu(installer) {
+  const rl=createInterface({input:process.stdin,output:process.stdout});
+  try {
+    const items=Object.keys(hosts);
+    console.log('Agent Trio  ·  当前用户安装管理\n');
+    for(const [index,key] of items.entries()){
+      try {
+        const info=installer.status(key);
+        console.log(index+1,key==='gemini'?'Antigravity':key,labels[info.state], '可恢复备份',info.backups.length);
+      } catch(e){console.log(index+1,key,e.message);}
+    }
+    const host=items[Number(await rl.question('\n选择宿主 1 / 2 / 3，直接回车退出  '))-1];
+    if (!host) return;
+    const info=installer.status(host);
+    console.log('安装位置',info.target,'\n备份位置',info.archive);
+    if(info.busy) {
+      if(!info.recoverable) throw Error('安装器可能仍在运行或锁信息不完整，请稍后检查。');
+      console.log('上次操作中断。若当前目录缺失，恢复已校验的旧版。已存在的目录将保持不变。');
+      if((await rl.question('输入 YES 恢复，其他输入退出  ')).trim()!=='YES') return;
+      const result=installer.change(host,'recover');
+      console.log(result.state==='recovered'?'已恢复旧版。':'已保留当前安装。','请重新打开安装器检查状态。');
+      return;
+    }
+    if (info.backups.length) console.log('最近备份',info.backups[0]);
+    const names=['安装或升级','归档卸载','恢复最近备份'];
+    const index=Number(await rl.question('1 安装或升级    2 归档卸载    3 恢复最近备份    回车退出  '))-1;
+    const action=['install','uninstall','restore'][index];
+    if (!action) return;
+    if(info.state!=='missing') console.log('现有目录会完整归档。新版本不会自动合并本地改动。');
+    if((await rl.question('确认'+names[index]+'？输入 YES 继续  ')).trim()!=='YES') return;
+    const result=installer.change(host,action,{archiveLocal:true,expected:info,backup:info.backups[0]});
+    console.log(result.state==='unchanged'?'当前状态无需改动':'已完成。请重启对应宿主。');
+    if(result.previous) console.log('旧版保存在',result.previous);
+  } finally { rl.close(); }
+}
+
+async function main(){
+  if (Number(process.versions.node.split('.')[0])<24) throw Error('需要 Node.js 24 或更高版本');
+  const {values,positionals}=parseArgs({allowPositionals:true,options:{
+    host:{type:'string'},'archive-local':{type:'boolean'},backup:{type:'string'},help:{type:'boolean'},
+  }});
+  if(values.help) return console.log('node tools/setup.mjs [status|install|uninstall|restore|recover] --host codex|gemini|zcode [--archive-local] [--backup ID]');
+  const installer=createInstaller();
+  if (!positionals.length) return menu(installer);
+  const [action]=positionals;
+  if (positionals.length!==1) throw Error('请指定一项操作');
+  const result=action==='status' ? (values.host ? installer.status(values.host) : Object.keys(hosts).map(installer.status))
+    : installer.change(values.host,action,{archiveLocal:values['archive-local'],backup:values.backup});
+  console.log(encode(result));
+}
+if(import.meta.main ?? (process.argv[1] && resolve(process.argv[1])===fileURLToPath(import.meta.url))){
+  main().catch(e=>{console.error(e.message);process.exitCode=1;});
+}

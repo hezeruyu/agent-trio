@@ -6,7 +6,7 @@
 
 需要 Windows、Node.js 24，以及你计划调用的客户端。先在客户端完成原生登录。ZCode 还需要在桌面客户端配置可用的模型，Antigravity 需要安装官方 `agy` CLI。[Antigravity CLI 安装文档](https://antigravity.google/docs/getting-started/)
 
-从 [v1.0.0 发布包](https://github.com/2923542100-netizen/agent-trio/archive/refs/tags/v1.0.0.zip) 下载并解压。在解压目录打开 PowerShell，将 `SKILL.md` 和 `scripts` 一起复制到所需宿主的 `agent-trio` 技能目录。
+解压后双击 `Setup-Windows.cmd`，选择一个宿主。确认显示的安装位置，选择安装或升级，输入 `YES` 后才会写入。安装不需要管理员权限，不会替你登录。安装后重启对应宿主。工具按下表操作默认技能目录，自定义目录请手动管理。
 
 | 宿主 | 安装目录 |
 | --- | --- |
@@ -14,20 +14,30 @@
 | ZCode | `%USERPROFILE%\.zcode\skills\agent-trio` |
 | Antigravity | `%USERPROFILE%\.gemini\config\skills\agent-trio` |
 
-首次安装三份时，可以在解压目录运行一次。更新旧安装时请备份本地修改。
+### 升级、卸载和回滚
+
+安装器只复制 `SKILL.md`、运行脚本和版本标记。升级前先在同一磁盘暂存并校验，旧目录完整移到 `skills` 同级的 `agent-trio-versions\<ID>\previous`，避免旧版仍被宿主扫描。归档卸载同样保留目录。恢复会先比对归档时记录的核心文件哈希，再把选定备份移回。当前版本也会归档。校验不包含用户附加文件。若替换和自动回退均因占用而失败，关闭相关程序，重新打开安装器，按恢复提示处理。备份可能包含本地文件，请保管好。关闭占用文件的程序再操作。
+
+如需指定版本，在 Skill 根目录使用 PowerShell。以下命令按需选择，每行独立执行。
 
 ```powershell
-$skillRoots = @(
-  "$env:USERPROFILE\.codex\skills\agent-trio"
-  "$env:USERPROFILE\.zcode\skills\agent-trio"
-  "$env:USERPROFILE\.gemini\config\skills\agent-trio"
-)
-foreach ($root in $skillRoots) {
-  New-Item -ItemType Directory -Force -Path (Join-Path $root 'scripts') | Out-Null
-  Copy-Item -LiteralPath '.\SKILL.md' -Destination $root
-  Copy-Item -LiteralPath '.\scripts\trio.mjs', '.\scripts\backends.mjs', '.\scripts\run-zcode.mjs' -Destination (Join-Path $root 'scripts')
-}
+node .\tools\setup.mjs status
+node .\tools\setup.mjs recover --host codex
+node .\tools\setup.mjs install --host codex
+node .\tools\setup.mjs uninstall --host codex
+node .\tools\setup.mjs restore --host codex
+node .\tools\setup.mjs restore --host codex --backup '从 status 的 backups 中选一个 ID'
 ```
+
+手动安装或存在本地修改时，命令行会停止。确认需要将整个旧目录归档后才追加 `--archive-local`，不会合并文件。无法识别的目录、链接或被占用的文件会阻止操作。发生中断时先检查 `status`。若出现 `recoverable: true`，可以重新打开菜单选择恢复，也可以运行 `recover`。此命令只在上一次安装进程确认已退出后处理旧锁。若目标缺失，先校验再移回旧版。目标仍在时保留原状。如果进程仍在运行、锁信息不完整或校验不通过，工具会停止。安装器不写入客户端登录配置。
+
+运行 `node --test "tests/*.test.mjs"` 可在临时目录验证安装、回滚和离线模拟调用。手动触发的 Windows Actions 仅执行测试。
+
+## Windows 客户端位置
+
+默认优先查找 Codex 桌面版的 bin 目录及 PATH 中的 codex.exe。对于全局 npm 安装，也会检查 PATH 上 codex.cmd 同目录的 @openai 包中是否有对应架构的原生程序。支持 x64 和 ARM64 的常用目录布局。不会执行批处理包装脚本。Antigravity 使用官方 agy.exe。
+
+有多个版本或非标准目录时，可以在启动前给当前 PowerShell 设置 `AGENT_TRIO_CODEX_EXE` 或 `AGENT_TRIO_AGY_EXE`，值为可信任的原生程序绝对路径。指定路径无效时不切换到其他版本。ZCode 可用 `ZCODE_INSTALL_DIR` 指定安装目录。重新打开宿主后确认它继承了设置。用 `doctor --json` 检查本机检测结果，输出可能包含本地路径。
 
 ## 第一次派单
 
@@ -42,10 +52,16 @@ node $trio exec --from codex --target zcode --cwd (Get-Location).Path --permissi
 
 派发方用 `--from`，接收方用 `--target`，两者可从 `codex`、`zcode` 和 `gemini` 中选择。`gemini` 对应官方 Antigravity CLI。嵌套派单会继承调用链，默认最多两跳，遇到环路时退出。恢复会话前，调度器检查会话是否被占用。
 
-ZCode 在新会话中使用本机配置里首个启用的模型。用 `--provider` 和 `--model` 精确指定，或设置 `AGENT_TRIO_ZCODE_PROVIDER` 作为新会话的默认供应商。Codex 默认使用 `gpt-6.2-sol/high` 和 HTTPS。交互权限、恢复方式、退出码等参数见 [SKILL.md](SKILL.md)。
+ZCode 在新会话中使用本机配置里首个启用的模型。用 `--provider` 和 `--model` 精确指定，或设置 `AGENT_TRIO_ZCODE_PROVIDER` 作为新会话的默认供应商。Codex 默认使用 `gpt-6.2-sol/high` 和 HTTPS。新任务建议显式指定 `--permission-mode read-only`，需要修改工作区时可指定 `workspace-write`。CLI 兼容旧版，省略时仍为 `full-access`，会绕过审批与沙箱。Codex 续接目前仅支持全权限。交互权限、恢复方式、退出码等参数见 [SKILL.md](SKILL.md)。
 
 桌面路径和登录由各自客户端管理。ZCode 安装在非默认位置时，可以设置 `ZCODE_INSTALL_DIR`。
 
 ## 授权
 
 本仓库代码采用 [MIT](LICENSE)。
+
+## 可选监控
+
+本候选版需要 scripts 下的全部 mjs 文件（包括 profile.mjs）。宿主登录由各客户端管理。看板集成遵循 SKILL.md 中的可选设置。可从看板的 Windows 启动菜单启用本机用户级关联，无需修改环境变量。Windows 联合包根目录的 README.md 提供免安装试用方法。
+
+当前版本支持看板发起的本地取消请求。取消结果以退出码 6 和 cancelled 字段标记。它不会撤销已有修改，也无法保证远端立即停止计费。
