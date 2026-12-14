@@ -43,6 +43,7 @@ export function resultMetrics(data) {
     if (value !== undefined) usage[key] = value;
   }
   return {
+    modelSource: ['reported','requested'].includes(data.modelSource) ? data.modelSource : null,
     durationMs: count(data.durationMs) ? data.durationMs : null,
     failureKind: ['timeout','idle-timeout','interrupted','launch','limit','auth','balance','network','model','config'].includes(data.failureKind)
       ? data.failureKind : null,

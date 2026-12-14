@@ -1,4 +1,4 @@
-// Windows installer, run with Node.js 24. Only the selected host is touched.
+// Windows installer, run with Node.js 24. Sync holds all three installation locks.
 // Old installations are renamed outside skills/, never recursively deleted.
 import { createHash, randomUUID } from 'node:crypto';
 import { lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, rmdirSync, unlinkSync, writeFileSync } from 'node:fs';
@@ -166,23 +166,38 @@ export function createInstaller({home=homedir(), bundle=source, move=renameSync}
   function change(host, action, {archiveLocal=false, backup, expected}={}) {
     if (action==='recover') return recover(host);
     if (!['install','uninstall','restore'].includes(action)) throw Error('未知操作');
+    return locked(host, lease => apply(lease,action,{archiveLocal,backup,expected}));
+  }
+
+  function locked(host, run) {
     const paths = locations(host);
-    const {target,archive,root,lock} = paths;
+    const {archive,lock} = paths;
     mkdirSync(archive,{recursive:true});
     try { mkdirSync(lock); } catch { throw Error('操作已锁定，请先检查是否有未完成安装 ' + lock); }
     const token=Date.now()+'-'+randomUUID();
     const owner=join(lock,'owner.json');
     const transfer=join(lock,'transfer.json');
-    let keepForRecovery=false;
+    const lease={host,paths,token,transfer};
     try {
       writeRecord(owner,{host,token,pid:process.pid});
+      return run(lease);
+    } finally {
+      if (!lease.keepForRecovery) {
+        for(const path of [transfer,owner]) if(regular(path)) unlinkSync(path);
+        rmdirSync(lock);
+      }
+    }
+  }
+
+  function apply(lease,action,{archiveLocal=false,backup,expected}={}) {
+      const {host,paths:{target,archive,root},token,transfer}=lease;
       const info = status(host);
       if (expected && (expected.state!==info.state || expected.version!==info.version)) {
         throw Error('目标已改变，请重新检查后再操作');
       }
       if (info.state === 'unknown') throw Error('目标不是可识别的 Agent Trio，已保留原目录');
       if (info.state === 'missing' && action === 'uninstall') return {state:'unchanged'};
-      if (info.state === 'installed' && action === 'install' && info.version === bundleVersion()) {
+      if (action === 'install' && matches(info, bundleVersion())) {
         return {state:'unchanged'};
       }
       if (['modified','manual'].includes(info.state) && !archiveLocal) {
@@ -209,7 +224,7 @@ export function createInstaller({home=homedir(), bundle=source, move=renameSync}
           writeFileSync(join(candidate,name),readFileSync(join(bundle,name)),{flag:'wx'});
         }
         if (fingerprint(candidate,true)!==version) throw Error('复制后校验失败，现有安装未变更');
-        writeFileSync(join(candidate,marker), encode({host,version,installedAt:new Date().toISOString()}),{flag:'wx'});
+        writeFileSync(join(candidate,marker), encode({version}),{flag:'wx'});
         if(inspect(candidate).state!=='installed') throw Error('安装包中没有有效的 Agent Trio 技能定义');
       }
       const old = info.state!=='missing';
@@ -225,7 +240,7 @@ export function createInstaller({home=homedir(), bundle=source, move=renameSync}
           catch {
             // Both moves failed. Retain the transaction so the next launch
             // can run the same verified recovery as after a process crash.
-            keepForRecovery=true;
+            lease.keepForRecovery=true;
             throw Error('安装和自动回退均未完成。旧版仍在 '+previous+'。请关闭占用它的程序并重新打开安装器恢复。');
           }
         }
@@ -233,14 +248,66 @@ export function createInstaller({home=homedir(), bundle=source, move=renameSync}
       }
       return {state:action==='uninstall'?'archived':action==='restore'?'restored':'installed',
         target,backup:old?id:null,previous:old?previous:null};
-    } finally {
-      if (!keepForRecovery) {
-        for(const path of [transfer,owner]) if(regular(path)) unlinkSync(path);
-        rmdirSync(lock);
+  }
+
+  function matches(info,version) {
+    return info.state==='installed' && info.version===version &&
+      readFileSync(join(info.target,marker),'utf8')===encode({version});
+  }
+  function verify() {
+    const version=bundleVersion();
+    const results=Object.keys(hosts).map(host=>{
+      const info=status(host);
+      return {host,state:info.state,version:info.version,match:matches(info,version),busy:info.busy};
+    });
+    return {version,ok:results.every(r=>r.match),results};
+  }
+  function sync({archiveLocal=false,expected}={}) {
+    const keys=Object.keys(hosts);
+    const leases=[];
+    function acquire(index){
+      if (index<keys.length) return locked(keys[index],lease=>{
+        leases.push(lease);
+        return acquire(index+1);
+      });
+      const version=bundleVersion();
+      const before=keys.map(status);
+      for(const [i,info] of before.entries()){
+        if(expected && (info.version!==expected[i].version || info.state!==expected[i].state))
+          throw Error(info.host+' 目标已改变');
+        if(info.state==='unknown') throw Error(info.host+' 无法识别，已停止同步');
+        if(!archiveLocal && ['manual','modified'].includes(info.state))
+          throw Error(info.host+' 含本地改动，请先确认 --archive-local');
+      }
+      const changes=[];
+      try {
+        for(const [i,lease] of leases.entries()){
+          if(bundleVersion()!==version) throw Error('安装包已变化');
+          const result=apply(lease,'install',{expected:before[i],archiveLocal});
+          if(result.state!=='unchanged') changes.push({lease,result});
+        }
+        const check=verify();
+        if(check.version!==version || !check.ok)
+          throw Error('同步后校验失败');
+        return {version,ok:true,changed:changes.map(({lease,result})=>({host:lease.host,backup:result.backup}))};
+      } catch(error) {
+        const failures=[];
+        for(const {lease,result} of changes.reverse()){
+          try {
+            const info=status(lease.host);
+            if(!matches(info,version)) throw Error('安装内容已改变，保留现场');
+            // The forward transfer has finished. Recovery now tracks the reverse transfer.
+            unlinkSync(lease.transfer);
+            apply(lease,result.backup?'restore':'uninstall',{backup:result.backup,expected:info});
+          } catch(e) { failures.push(lease.host+' '+e.message); }
+        }
+        if(failures.length) throw Error(error.message+'。部分回退未完成 '+failures.join(', '));
+        throw error;
       }
     }
+    return acquire(0);
   }
-  return {status,change,bundleVersion};
+  return {status,change,bundleVersion,sync,verify};
 }
 
 const labels={missing:'未安装',installed:'由安装器管理',modified:'检测到本地改动',manual:'旧版或手动安装',unknown:'无法识别，保留原状'};
@@ -255,7 +322,15 @@ async function menu(installer) {
         console.log(index+1,key==='gemini'?'Antigravity':key,labels[info.state], '可恢复备份',info.backups.length);
       } catch(e){console.log(index+1,key,e.message);}
     }
-    const host=items[Number(await rl.question('\n选择宿主 1 / 2 / 3，直接回车退出  '))-1];
+    const choice=Number(await rl.question('\n选择宿主 1 / 2 / 3，4 同步三端，5 校验三端，直接回车退出  '));
+    if(choice===5) return console.log(encode(installer.verify()));
+    if(choice===4) {
+      const expected=items.map(installer.status);
+      console.log('将安装或更新全部三个宿主，现有本地改动会归档。');
+      if((await rl.question('输入 YES 同步，其他输入退出  ')).trim()!=='YES') return;
+      return console.log(encode(installer.sync({archiveLocal:true,expected})));
+    }
+    const host=items[choice-1];
     if (!host) return;
     const info=installer.status(host);
     console.log('安装位置',info.target,'\n备份位置',info.archive);
@@ -285,11 +360,18 @@ async function main(){
   const {values,positionals}=parseArgs({allowPositionals:true,options:{
     host:{type:'string'},'archive-local':{type:'boolean'},backup:{type:'string'},help:{type:'boolean'},
   }});
-  if(values.help) return console.log('node tools/setup.mjs [status|install|uninstall|restore|recover] --host codex|gemini|zcode [--archive-local] [--backup ID]');
+  if(values.help) return console.log('node tools/setup.mjs [status|install|uninstall|restore|recover|sync|verify] --host codex|gemini|zcode [--archive-local] [--backup ID]');
   const installer=createInstaller();
   if (!positionals.length) return menu(installer);
   const [action]=positionals;
   if (positionals.length!==1) throw Error('请指定一项操作');
+  if(action==='sync' || action==='verify'){
+    if(values.host || values.backup) throw Error('三端操作不接受 --host 或 --backup');
+    const result=action==='sync'?installer.sync({archiveLocal:values['archive-local']}):installer.verify();
+    console.log(encode(result));
+    if(!result.ok || result.results?.some(row=>row.busy)) process.exitCode=1;
+    return;
+  }
   const result=action==='status' ? (values.host ? installer.status(values.host) : Object.keys(hosts).map(installer.status))
     : installer.change(values.host,action,{archiveLocal:values['archive-local'],backup:values.backup});
   console.log(encode(result));

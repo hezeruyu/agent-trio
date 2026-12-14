@@ -1,5 +1,5 @@
 import { spawn, spawnSync } from "node:child_process";
-import { createReadStream, existsSync, readdirSync, statSync } from "node:fs";
+import { createReadStream, existsSync, lstatSync, readFileSync, readdirSync, statSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { createInterface } from "node:readline";
@@ -16,7 +16,31 @@ const zcodeInstall = process.env.ZCODE_INSTALL_DIR?.trim() || path.join(localApp
 const zcodeEntry = path.join(zcodeInstall, "resources", "glm", "zcode.cjs");
 const zcodeBuiltinConfig = path.join(zcodeInstall, "resources", "config", "provider", "zcode-builtin.json");
 const zcodePersonalConfig = path.join(home, ".zcode", "v2", "provider_config.json");
-const zcodeProvider = process.env.AGENT_TRIO_ZCODE_PROVIDER?.trim() || undefined;
+// User-specific defaults live outside the managed Skill directories.
+export function zcodeRoute(command, options, base = home, override = process.env.AGENT_TRIO_ZCODE_PROVIDER) {
+  const model = options.model;
+  if (model?.includes("/") || (command === "resume" && !model)) return {provider: options.provider, model};
+  if (override?.trim()) return {provider: options.provider ?? override.trim(), model};
+  const dir = path.join(base, ".agent-trio");
+  const file = path.join(dir, "zcode-routing.json");
+  const fallback = {provider: options.provider, model};
+  if (!existsSync(dir)) return fallback;
+  if (lstatSync(dir).isSymbolicLink()) invalid("Unsafe Agent Trio profile directory.");
+  const info = lstatSync(file, {throwIfNoEntry: false});
+  if (!info) return fallback;
+  const bad = () => invalid("Invalid .agent-trio/zcode-routing.json. Check provider and model.");
+  if (!info.isFile() || info.isSymbolicLink() || info.size > 4096) bad();
+  let config;
+  try { config = JSON.parse(readFileSync(file, "utf8").replace(/^\uFEFF/, "")); }
+  catch { bad(); }
+  const token = value => typeof value === "string" && /^[\p{L}\p{N}][\p{L}\p{N}._:-]{0,159}$/u.test(value);
+  if (!token(config?.provider) || !token(config?.model) ||
+      (config.alias !== undefined && !token(config.alias)) ||
+      Object.keys(config).some(k => !["provider","model","alias"].includes(k))) bad();
+  const provider = options.provider ?? config.provider;
+  const same = [config.provider,config.alias].some(x => x?.toLowerCase() === provider.toLowerCase());
+  return {provider,model: model ?? (same && command === "exec" ? config.model : undefined)};
+}
 const codexModel = "gpt-6.2-sol";
 const uuid = /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i;
 
@@ -488,7 +512,7 @@ async function runCodex(context) {
   }
   let metadata = {};
   try { metadata = await codexTurnMetadata(id, started); } catch {}
-  return success({ ...details, modelId: metadata.modelId ?? null, reasoningLevel: metadata.reasoningLevel ?? null,
+  return success({ ...details, modelId: metadata.modelId ?? null, modelSource: metadata.modelId ? "reported" : null, reasoningLevel: metadata.reasoningLevel ?? null,
     backendExitCode: run.code, response, usage: completed.usage });
 }
 
@@ -532,8 +556,7 @@ async function runZCode(context) {
   if (options.cwd || command === "exec") args.push("--cwd", context.cwd);
   const qualifiedModel = options.model?.includes("/");
   if (options.provider && qualifiedModel) invalid("Use --provider or provider/model syntax for ZCode.");
-  const provider = options.provider ?? (!qualifiedModel && command === "exec" ? zcodeProvider : undefined);
-  const model = options.model;
+  const {provider, model} = zcodeRoute(command, options);
   if (provider) args.push("--provider", provider);
   if (model) args.push("--model", model);
   for (const key of ["reasoning", "permission-mode", "disallowed-tools"]) {
@@ -550,6 +573,7 @@ async function runZCode(context) {
   const details = {
     sessionId: reply?.sessionId ?? sessionId, cwd: reply?.cwd,
     providerId: reply?.providerId ?? null, modelId: usage?.modelId ?? reply?.modelId ?? null,
+    modelSource: usage?.modelId ? "reported" : reply?.modelId ? "requested" : null,
     requestedModel: model ?? null,
     reasoningLevel: reply?.reasoningLevel ?? null, permissionMode: reply?.permissionMode ?? null,
     usage: usage ? {
@@ -598,7 +622,7 @@ async function runGemini(context) {
   });
   const details = {
     backend: "agy", cwd, sessionId: reply?.conversation_id ?? options["session-id"],
-    requestedModel: options.model ?? null, modelId: init?.model ?? null,
+    requestedModel: options.model ?? null, modelId: init?.model ?? null, modelSource: init?.model ? "reported" : null,
     permissionMode: init?.permission_mode ?? mode ?? null, usage: reply?.usage ?? null,
   };
   if (run.code !== 0 || run.stopReason || reply?.status !== "SUCCESS" || typeof reply.response !== "string" || !reply.response.trim()) {
@@ -625,8 +649,9 @@ async function doctorZCode() {
   if (unavailable) return { ready: false, status: "missing", detail: unavailable };
   const run = await zcodeCommand(["list-models"]);
   const rows = parseJson(run.stdout);
+  const {provider:zcodeProvider,model:defaultModel} = zcodeRoute("exec", {});
   const match = Array.isArray(rows) && rows.find((model) =>
-    model.enabled && (!zcodeProvider || [model.providerId, model.providerName, model.templateId].some(
+    model.enabled && (!defaultModel || model.modelId.toLowerCase()===defaultModel.toLowerCase()) && (!zcodeProvider || [model.providerId, model.providerName, model.templateId].some(
       (value) => value?.toLowerCase() === zcodeProvider.toLowerCase())));
   return { ready: Boolean(match && run.code === 0), status: match && run.code === 0 ? "ready" : "check-catalog",
     detail: match && run.code === 0 ? `Node ${process.version}; enabled ZCode model ${match.modelId}.`

@@ -222,3 +222,62 @@ test('安装替换和自动回退同时被占用时，下次启动可验证并�
   assert.equal(x.status('codex').version,installed.version);
   assert.equal(x.status('codex').busy,false);
 });
+
+test('sync installs identical bytes and upgrades only changed hosts',t=>{
+  const x=fixture(t);
+  assert.equal(x.verify().ok,false);
+  assert.equal(x.sync().changed.length,3);
+  assert.equal(x.verify().ok,true);
+  const files=Object.keys(hosts).map(h=>readFileSync(join(x.status(h).target,'.agent-trio-install.json'),'utf8'));
+  assert.equal(new Set(files).size,1);
+  assert.deepEqual(x.sync().changed,[]);
+  writeFileSync(join(x.status('gemini').target,'SKILL.md'),'---\nname: agent-trio\n---\ncustom');
+  assert.throws(()=>x.sync(),/archive-local/);
+  assert.deepEqual(x.sync({archiveLocal:true}).changed.map(c=>c.host),['gemini']);
+  assert.ok(x.verify().ok);
+});
+test('sync preflights all hosts before switching any directory',t=>{
+  const x=fixture(t);
+  mkdirSync(x.status('gemini').lock,{recursive:true});
+  assert.throws(()=>x.sync(),/锁定/);
+  assert.equal(x.status('codex').state,'missing');
+  assert.equal(x.status('zcode').busy,false);
+});
+test('failure on third host reverses an upgrade and a fresh install',t=>{
+  const x=fixture(t);
+  x.change('codex','install');
+  const old=x.status('codex').version;
+  writeFileSync(join(x.bundle,'scripts','metrics.mjs'),'// revision');
+  const target=x.status('gemini').target;
+  const broken=createInstaller({...x,move(from,to){
+    if(to===target) throw Error('busy');
+    renameSync(from,to);
+  }});
+  assert.throws(()=>broken.sync(),/busy/);
+  assert.equal(x.status('codex').version,old);
+  for(const h of ['zcode','gemini']) assert.equal(x.status(h).state,'missing');
+  assert.ok(x.sync().ok);
+});
+test('sync preserves external routing, command overrides and original resume settings',async t=>{
+  const {zcodeRoute}=await import('../scripts/backends.mjs');
+  const x=fixture(t);
+  const base=join(x.home,'.agent-trio');
+  mkdirSync(base);
+  const file=join(base,'zcode-routing.json');
+  const data=JSON.stringify({provider:'mock-provider',alias:'本机',model:'daily'});
+  writeFileSync(file,data);
+  x.sync();
+  writeFileSync(join(x.bundle,'scripts','metrics.mjs'),'// revision');
+  x.sync();
+  assert.equal(readFileSync(file,'utf8'),data);
+  const route=(opts={},cmd='exec',env='')=>zcodeRoute(cmd,opts,x.home,env);
+  assert.deepEqual(route(),{provider:'mock-provider',model:'daily'});
+  assert.equal(route({provider:'本机'}).model,'daily');
+  assert.equal(route({provider:'other'}).model,undefined);
+  assert.equal(route({model:'design'}).provider,'mock-provider');
+  assert.equal(route({model:'other/design'}).provider,undefined);
+  assert.deepEqual(route({},'resume'),{provider:undefined,model:undefined});
+  assert.deepEqual(route({},'exec','other'),{provider:'other',model:undefined});
+  writeFileSync(file,'bad json');
+  assert.throws(()=>route(),/Invalid/);
+});

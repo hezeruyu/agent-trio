@@ -14,6 +14,16 @@
 | ZCode | `%USERPROFILE%\.zcode\skills\agent-trio` |
 | Antigravity | `%USERPROFILE%\.gemini\config\skills\agent-trio` |
 
+### 同步三端
+
+安装菜单选 4 同步，选 5 核验。也可在此仓库执行 `node tools/setup.mjs sync` 与 `node tools/setup.mjs verify`。首次迁移手动安装时，检查原目录后给 sync 增加 `--archive-local`。校验以当前仓库为基准，核对各端的 SHA-256、安装标记及额外文件。发现偏差或正在安装时，verify 返回非零退出码。
+
+同步会先取得所有安装锁，再依次切换。相同版本跳过。遇到普通替换失败时，会尝试反向恢复本次已切换的目录。断电或强制退出后，用 status 和下方 recover 逐端检查，再重新 sync。升级时请避开正在派单的时段。
+
+### 个人路由
+
+在用户主目录创建 `.agent-trio/zcode-routing.json`，例如 `{"provider":"my-provider","alias":"本机","model":"my-model"}`。alias 可选，只填模型与供应商标识。该文件独立于三端安装和归档。未设置时沿用本机 ZCode 启用顺序。显式传入其他供应商或完整的 provider/model 时，不套用这个默认模型。环境变量 AGENT_TRIO_ZCODE_PROVIDER 覆盖本机文件，续接且未选模型时沿用会话。
+
 ### 升级、卸载和回滚
 
 安装器只复制 `SKILL.md`、运行脚本和版本标记。升级前先在同一磁盘暂存并校验，旧目录完整移到 `skills` 同级的 `agent-trio-versions\<ID>\previous`，避免旧版仍被宿主扫描。归档卸载同样保留目录。恢复会先比对归档时记录的核心文件哈希，再把选定备份移回。当前版本也会归档。校验不包含用户附加文件。若替换和自动回退均因占用而失败，关闭相关程序，重新打开安装器，按恢复提示处理。备份可能包含本地文件，请保管好。关闭占用文件的程序再操作。
