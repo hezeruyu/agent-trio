@@ -17,7 +17,7 @@ function fixture(t) {
   writeFileSync(join(home, ".zcode/v2/provider_config.json"), "{}");
   writeFileSync(join(home, "resources/config/provider/zcode-builtin.json"), "{}");
   copyFileSync(join(import.meta.dirname, "zcode-fixture.cjs"), join(home, "resources/glm/zcode.cjs"));
-  function run(scenario, args = [], extra = {}, direct = false) {
+  function run(scenario, args = [], extra = {}, direct = false, useDefaults = false) {
     const env = {
       HOME: home, USERPROFILE: home, LOCALAPPDATA: home, APPDATA: home,
       ZCODE_INSTALL_DIR: home, TRIO_FIXTURE: scenario, TEMP: home, TMP: home,
@@ -27,13 +27,24 @@ function fixture(t) {
     const result = spawnSync(process.execPath, [script, "resume",
       ...(direct ? [] : ["--target", "zcode", "--from", "codex"]),
       "--session-id", "sess_offline", "--cwd", home, "--prompt", "PRIVATE-PROMPT",
-      ...(args.includes("--timeout") ? [] : ["--timeout", "5"]), "--json", ...args],
+      ...(useDefaults || args.includes("--timeout") ? [] : ["--timeout", "5"]), "--json", ...args],
       { cwd: home, env, encoding: "utf8", timeout: 10000 });
     assert.ifError(result.error);
     return { code: result.status, out: result.stdout, err: result.stderr };
   }
   return { home, run };
 }
+
+test("a resumed ZCode turn defaults to no total or idle deadline", t => {
+  const {home,run} = fixture(t);
+  const dir = join(home,"logs");
+  const r = run("ok", [], {AGENT_TRIO_MONITOR:"1", AGENT_TRIO_DASHBOARD_DIR:dir}, false, true);
+  assert.equal(r.code, 0);
+  const path = join(dir, JSON.parse(r.out).dispatchId + ".jsonl");
+  const record = JSON.parse(readFileSync(path,"utf8").split("\n")[0]);
+  assert.equal(record.timeoutSeconds, 0);
+  assert.equal(record.idleTimeoutSeconds, 0);
+});
 
 test("new reply, even if notification arrives before send acknowledgement", t => {
   const r = fixture(t).run("ok");

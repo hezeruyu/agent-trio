@@ -219,7 +219,7 @@ function runProcess(binary, args, { cwd, env, input, onLine, onEvent, timeout = 
       if (!stopReason && child.exitCode === null && child.signalCode === null) idle?.refresh();
     };
     if (onPhase) child.on("message", phase => {
-      if (phase === "heartbeat") return pulse();
+      if (phase === "heartbeat") { pulse(); return onPhase(phase); }
       if (phase !== "session" && phase !== "processing" && phase !== "reply") return;
       pulse();
       onPhase(phase);
@@ -499,7 +499,7 @@ async function runCodex(context) {
   const run = await runProcess(binary, args, {
     cwd, env, timeout, input: prompt, idleTimeout: context.idleTimeout, watch: context.watch,
     onEvent(event) {
-      context.activity?.(activityOf(event, "codex"));
+      context.activity?.(activityOf(event, "codex") ?? (typeof event.type === "string" ? "heartbeat" : undefined));
       if (event.type === "thread.started") threadId ??= event.thread_id;
       if (event.type === "item.completed" && event.item?.type === "agent_message") response = event.item.text;
       if (event.type === "turn.completed") completed = event;
@@ -619,7 +619,7 @@ async function runGemini(context) {
   const run = await runProcess(binary, args, {
     cwd, env, input, timeout: timeout ? timeout + 10 : 0, idleTimeout: context.idleTimeout, watch: context.watch,
     onEvent(event) {
-      context.activity?.(activityOf(event, "gemini"));
+      context.activity?.(activityOf(event, "gemini") ?? (typeof event.event === "string" ? "heartbeat" : undefined));
       if (event.event === "init") init ??= event.init;
       if (event.event === "result") reply = event.result;
     },

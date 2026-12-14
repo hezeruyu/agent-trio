@@ -32,6 +32,7 @@ node $trio exec --from codex --target gemini --cwd (Get-Location).Path --permiss
 - `exec` 或 `resume` 只接收一种 prompt 输入。多行或带引号的文本可用 UTF-8 `--prompt-file`，或通过管道传给 `--prompt-stdin` 并结束输入。提示词文件、输出文件与日志必须分开，指向同一文件的硬链接也会被拒绝。
 - `resume --session-id ID` 从 `list-sessions` 获取 ID。Codex 使用 UUID，ZCode 使用 `sess_…`，Antigravity CLI 使用会话 UUID。恢复前确认会话空闲。Codex 和 ZCode 优先沿用原工作目录。Codex 读取不到原目录时须提供 `--cwd`。调度器保持原生锁保护，不提供强制接管。
 - 省略 `--json` 时，成功的模型调用只输出最终文本。JSON 返回 `ok`、`exitCode`、`response`、`sessionId`、`durationMs` 和后端有提供的模型与用量字段。排障时可指定 `--log-file`，以 JSONL 追加调度时间、退出码和会话元数据。日志只记录调度元数据。启用日志时，返回的 JSON 及对应的 dispatch、complete 事件共享同一个 dispatchId，每次调用独立生成。`--output-last-message` 在成功时将文本写入新的 UTF-8 文件。
+- 已开启本机实时看板时，真实派单使用默认监控路径，不覆盖 `AGENT_TRIO_DASHBOARD_DIR`，保留继承的调用链。仅离线模拟测试使用隔离目录。
 - 根调用用 `--from` 标识当前宿主。子调用继承 `AGENT_TRIO_DEPTH`、`AGENT_TRIO_MAX_DEPTH`、`AGENT_TRIO_CHAIN`，每次执行或恢复追加目标并增加一跳。默认最多两跳。达到上限、目标已在链上或继承链无效时退出 `4`。沿用已继承的调用链。查询和 `doctor` 不消耗调用深度。
 - 退出码 `0` 成功，`1` 后端或 I/O 失败，`2` 会话占用，`3` 后端不可用或 `doctor` 发现至少一项未就绪，`4` 调用链阻断，`5` 参数错误，`6` 本地派单已取消。`doctor` 不提交模型请求，连接和额度以实际执行结果为准。
 
@@ -51,7 +52,7 @@ Antigravity 桌面 `agy-node.cmd` 提供 Electron Node 运行时。桌面 `Conve
 
 ## 长任务时限
 
-在 exec 和 resume 上可传 `--timeout`（总时长，默认 600 秒）和 `--idle-timeout`（无客户端协议活动的时长，默认关闭）。均接受 0 至 86400 的整数秒，0 表示关闭这一项。每次派单独立计时。若用户要求持续运行直至完成，可用 `--timeout 0`。若同时希望无活动半小时后停止，加 `--idle-timeout 1800`。长思考和耗时工具可能静默，不要默认启用无活动超时。无活动中断的 failureKind 为 `idle-timeout`，总时长中断为 `timeout`。重试前检查已完成的操作，避免重复执行。
+在 exec 和 resume 上可传 `--timeout`（总时长，默认关闭）和 `--idle-timeout`（无客户端协议活动的时长，默认关闭）。均接受 0 至 86400 的整数秒，0 表示关闭这一项。每次派单独立计时。默认等待客户端完成或手动取消，可能持续消耗额度。除非用户指定限时或任务本身有截止时间，派单时省略两个时限参数，不要为测试或长思考自动加时限。需要沿用旧版 10 分钟限制时显式传 `--timeout 600`。若希望无活动半小时后停止，加 `--idle-timeout 1800`。长思考和耗时工具可能静默，不要默认启用无活动超时。无活动中断的 failureKind 为 `idle-timeout`，总时长中断为 `timeout`。重试前检查已完成的操作，避免重复执行。
 
 ## 可选的本地看板
 

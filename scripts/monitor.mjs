@@ -56,7 +56,7 @@ export function observeTurn(options, result, hop, started) {
       writeFileSync(file, line("dispatch", {
         from, to: result.target, title, command: result.command,
         parentId: ids.test(parent) ? parent : null,
-        requestedModel: safe(options.model), metadataOnly: true, timeoutSeconds: Number(options.timeout ?? 600),
+        requestedModel: safe(options.model), metadataOnly: true, timeoutSeconds: Number(options.timeout ?? 0),
         idleTimeoutSeconds: Number(options["idle-timeout"] ?? 0),
         launcherPid: process.pid, launcherStartedAt: new Date(started - process.uptime() * 1000).toISOString(),
       }) + line("process", { pid: process.pid }), { flag: "wx", mode: 0o600 });
@@ -70,10 +70,19 @@ export function observeTurn(options, result, hop, started) {
   // Record only allowlisted transitions, never raw events or client arguments.
   let previous, lastAt = 0, written = 0, disabled = false;
   function activity(phase) {
-    if (disabled || written >= 96 || !phases.has(phase) || phase === previous) return;
+    if (disabled || (phase !== "heartbeat" && !phases.has(phase))) return;
     const now = Date.now();
-    if (written >= 6 && now-lastAt < 750 && phase !== "reply") return;
     try {
+      // Preserve liveness during long streams without replaying an identical
+      // stage, recording content, or manufacturing activity from a timer.
+      if (phase === "heartbeat" || phase === previous || written >= 96) {
+        if (now - (lastAt || started) >= 30000) {
+          appendFileSync(file, line("heartbeat", {}));
+          lastAt = now;
+        }
+        return;
+      }
+      if (written >= 6 && now-lastAt < 750 && phase !== "reply") return;
       appendFileSync(file, line("activity", {phase}));
       written++;
       previous = phase;

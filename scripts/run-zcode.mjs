@@ -76,7 +76,7 @@ Options (exec / resume):
   --surface <terminal|desktop>  Presentation surface (default: terminal)
   --runtime <node|electron>     Host runtime (default: node)
   --output-last-message <path>  Write final assistant reply UTF-8 to file
-  --timeout <seconds>           Turn timeout in seconds (default: 600, 0 disables)
+  --timeout <seconds>           Turn timeout in seconds (default: 0, no total limit)
   --json                        Emit machine-readable JSON output
 
 Options (resume):
@@ -561,7 +561,7 @@ async function runProtocolSession(paths, mode, args) {
       surface: { type: "string", default: "terminal" },
       "runtime": { type: "string", default: "node" },
       "output-last-message": { type: "string" },
-      timeout: { type: "string", default: "600" },
+      timeout: { type: "string", default: "0" },
       "activity-poll-ms": {type:"string", default:"0"},
       json: { type: "boolean", default: false },
     },

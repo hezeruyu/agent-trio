@@ -37,7 +37,7 @@ Turn options:
   --cwd DIR  --from codex|zcode|gemini  --provider ID  --model ID  --reasoning LEVEL
   --service-tier default|fast (Codex)     --permission-mode MODE (see SKILL.md)
   --prompt TEXT | --prompt-file UTF8_FILE | --prompt-stdin
-  --output-last-message FILE  --timeout SECONDS (default: 600, 0 disables total limit)
+  --output-last-message FILE  --timeout SECONDS (default: 0, no total limit)
   --idle-timeout SECONDS      Stop after no protocol activity (default: 0, off)
   --disallowed-tools LIST (ZCode)         --no-system-proxy-fallback (Codex)
 
@@ -239,7 +239,7 @@ try {
       if (error instanceof CliError) throw error;
       throw new CliError("Could not validate file paths (" + (error.code ?? "IO") + ").");
     }
-    const timeout = integer(options.timeout ?? "600", "--timeout", 0);
+    const timeout = integer(options.timeout ?? "0", "--timeout", 0);
     const idleTimeout = integer(options["idle-timeout"] ?? "0", "--idle-timeout", 0);
     if (idleTimeout > 86400) throw new CliError("--idle-timeout must be 86400 seconds or less.");
     if (timeout > 86400) throw new CliError("--timeout must be 86400 seconds or less.");
