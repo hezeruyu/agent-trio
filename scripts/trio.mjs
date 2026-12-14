@@ -10,7 +10,7 @@ const targets = Object.keys(backends);
 const commands = ["exec", "resume", "list-models", "list-sessions", "doctor"];
 const turnOptions = [
   "title", "cwd", "from", "provider", "model", "reasoning", "service-tier", "permission-mode",
-  "prompt", "prompt-file", "prompt-stdin", "output-last-message", "timeout",
+  "prompt", "prompt-file", "prompt-stdin", "output-last-message", "timeout", "idle-timeout",
   "disallowed-tools", "no-system-proxy-fallback",
 ];
 const commandOptions = {
@@ -37,7 +37,8 @@ Turn options:
   --cwd DIR  --from codex|zcode|gemini  --provider ID  --model ID  --reasoning LEVEL
   --service-tier default|fast (Codex)     --permission-mode MODE (see SKILL.md)
   --prompt TEXT | --prompt-file UTF8_FILE | --prompt-stdin
-  --output-last-message FILE  --timeout SECONDS (default: 600)
+  --output-last-message FILE  --timeout SECONDS (default: 600, 0 disables total limit)
+  --idle-timeout SECONDS      Stop after no protocol activity (default: 0, off)
   --disallowed-tools LIST (ZCode)         --no-system-proxy-fallback (Codex)
 
 All commands: --json  --log-file FILE
@@ -238,7 +239,9 @@ try {
       if (error instanceof CliError) throw error;
       throw new CliError("Could not validate file paths (" + (error.code ?? "IO") + ").");
     }
-    const timeout = integer(options.timeout ?? "600", "--timeout", 1);
+    const timeout = integer(options.timeout ?? "600", "--timeout", 0);
+    const idleTimeout = integer(options["idle-timeout"] ?? "0", "--idle-timeout", 0);
+    if (idleTimeout > 86400) throw new CliError("--idle-timeout must be 86400 seconds or less.");
     if (timeout > 86400) throw new CliError("--timeout must be 86400 seconds or less.");
     const limit = integer(options.limit ?? "10", "--limit", 1);
     if (limit > 1000) throw new CliError("--limit must be 1000 or less.");
@@ -260,7 +263,7 @@ try {
     } else {
       const backend = backends[result.target];
       const context = {
-        options, command, isTurn, timeout, limit, started,
+        options, command, isTurn, timeout, idleTimeout, limit, started,
         cwd: path.resolve(options.cwd ?? process.cwd()),
         env: { ...process.env, ...hop?.environment },
         hopEnv: hop?.environment,

@@ -47,6 +47,10 @@ Codex 默认走 HTTPS。系统 TUN 下若 Windows 代理回退超时，试用 `-
 
 Antigravity 桌面 `agy-node.cmd` 提供 Electron Node 运行时。桌面 `ConversationService` 文档提供创建会话和查询运行状态，未提供最终回复正文读取方法。只有桌面应用时，`doctor` 会标记 `agy-missing`，外部入站调用退出 `3`。Antigravity 本身可以通过本 Skill 委派给 Codex 和 ZCode。独立的 Gemini CLI 或 Antigravity Python SDK 需要各自单独配置。本入口的 Gemini 通道使用 `agy`。 [官方安装](https://antigravity.google/docs/getting-started/) · [Headless 模式](https://antigravity.google/docs/cli/headless/)
 
+## 长任务时限
+
+在 exec 和 resume 上可传 `--timeout`（总时长，默认 600 秒）和 `--idle-timeout`（无客户端协议活动的时长，默认关闭）。均接受 0 至 86400 的整数秒，0 表示关闭这一项。每次派单独立计时。若用户要求持续运行直至完成，可用 `--timeout 0`。若同时希望无活动半小时后停止，加 `--idle-timeout 1800`。长思考和耗时工具可能静默，不要默认启用无活动超时。无活动中断的 failureKind 为 `idle-timeout`，总时长中断为 `timeout`。重试前检查已完成的操作，避免重复执行。
+
 ## 可选的本地看板
 
 安装时保留 scripts 下的全部 mjs 文件。看板默认关闭。用户可以通过配套桌面看板启用当前用户的本地关联，或者为宿主同时设置 `AGENT_TRIO_MONITOR=1` 和 `AGENT_TRIO_DASHBOARD_DIR`。前者默认写到 `%USERPROFILE%\.agent-trio\history`，后者优先使用指定目录。`AGENT_TRIO_MONITOR=0` 可关闭当前进程的直接调用监控。

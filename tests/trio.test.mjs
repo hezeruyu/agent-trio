@@ -27,7 +27,7 @@ function fixture(t) {
     const result = spawnSync(process.execPath, [script, "resume",
       ...(direct ? [] : ["--target", "zcode", "--from", "codex"]),
       "--session-id", "sess_offline", "--cwd", home, "--prompt", "PRIVATE-PROMPT",
-      "--timeout", "5", "--json", ...args],
+      ...(args.includes("--timeout") ? [] : ["--timeout", "5"]), "--json", ...args],
       { cwd: home, env, encoding: "utf8", timeout: 10000 });
     assert.ifError(result.error);
     return { code: result.status, out: result.stdout, err: result.stderr };
@@ -198,4 +198,30 @@ test('adapter releases an inherited background pipe after the app-server exits',
   const result=JSON.parse(r.out);
   assert.equal(result.response,'NEW-ANSWER');
   assert.ok(result.durationMs<5500,'app-server handle stayed open for '+result.durationMs+'ms');
+});
+
+test("no total deadline: current-session activity extends the idle deadline", t => {
+  const {run} = fixture(t);
+  const ok = run("pulses", ["--timeout", "0", "--idle-timeout", "1"]);
+  assert.equal(ok.code, 0, ok.err + ok.out);
+  assert.equal(JSON.parse(ok.out).response, "NEW-ANSWER");
+  assert.doesNotMatch(ok.out + ok.err, /PRIVATE-EVENT/);
+  const quiet = run("unrelated", ["--timeout", "0", "--idle-timeout", "1"]);
+  assert.equal(quiet.code, 1);
+  assert.equal(JSON.parse(quiet.out).failureKind, "idle-timeout");
+});
+
+test("activity never extends a fixed ZCode deadline", t => {
+  const r = fixture(t).run("pulses", ["--timeout", "1", "--idle-timeout", "2"]);
+  assert.equal(r.code, 1);
+  assert.equal(JSON.parse(r.out).failureKind, "timeout");
+});
+
+test("reject invalid timeouts without starting a turn", t => {
+  const {run} = fixture(t);
+  for (const option of ["--timeout", "--idle-timeout"]) {
+    for (const value of ["-1", "0.1", "86401"]) {
+      assert.equal(run("noise", [option, value]).code, 5);
+    }
+  }
 });

@@ -76,7 +76,7 @@ Options (exec / resume):
   --surface <terminal|desktop>  Presentation surface (default: terminal)
   --runtime <node|electron>     Host runtime (default: node)
   --output-last-message <path>  Write final assistant reply UTF-8 to file
-  --timeout <seconds>           Turn timeout in seconds (default: 600)
+  --timeout <seconds>           Turn timeout in seconds (default: 600, 0 disables)
   --json                        Emit machine-readable JSON output
 
 Options (resume):
@@ -626,10 +626,10 @@ async function runProtocolSession(paths, mode, args) {
 
   let reasoningLevel =
     resolvedModel?.reasoningLevel || values.reasoning?.trim() || undefined;
-  const timeoutMs = Math.max(
-    5000,
-    (Number.parseInt(values.timeout, 10) || 600) * 1000
-  );
+  if (!/^\d+$/.test(values.timeout) || Number(values.timeout) > 86400) {
+    throw new Error("--timeout must be an integer from 0 to 86400.");
+  }
+  const timeoutMs = Number(values.timeout) * 1000;
 
   const spawnExe =
     values.runtime === "electron" ? paths.zcodeExe : process.execPath;
@@ -659,6 +659,15 @@ async function runProtocolSession(paths, mode, args) {
   let activeSessionId = null;
   let turnWaiter = null;
 
+  // Only fixed phase names cross the optional IPC channel. Never forward RPC bodies.
+  let lastProgress = -Infinity;
+  function report(phase) {
+    if (!process.connected || !process.send) return;
+    const now = performance.now();
+    if (phase === "processing" && now - lastProgress < 200) return;
+    if (phase === "processing") lastProgress = now;
+    try { process.send(phase, () => {}); } catch { /* observer unavailable */ }
+  }
   const rl = readline.createInterface({ input: child.stdout, crlfDelay: Infinity });
   rl.on("line", (line) => {
     const trimmed = line.trim();
@@ -674,6 +683,10 @@ async function runProtocolSession(paths, mode, args) {
       const p = pending.get(msg.id);
       if (p) {
         pending.delete(msg.id);
+        if (!msg.error && !failure) {
+          if (!activeSessionId) report("session");
+          else if (turnWaiter) report("processing");
+        }
         if (msg.error) {
           const err = new Error(
             msg.error.message || `RPC error ${msg.error.code}`
@@ -718,18 +731,15 @@ async function runProtocolSession(paths, mode, args) {
       } catch {}
       return;
     }
-    if (
-      msg.method === "state.updated" &&
-      msg.params &&
-      (!activeSessionId || msg.params.sessionId === activeSessionId) &&
-      (msg.params.reason === "prompt_completed" ||
-        msg.params.reason === "prompt_failed")
-    ) {
-      if (turnWaiter) {
-        const w = turnWaiter;
-        turnWaiter = null;
-        w.resolve(msg.params);
+    if (msg.method === "state.updated" && activeSessionId && msg.params?.sessionId === activeSessionId && turnWaiter) {
+      if (msg.params.reason !== "prompt_completed" && msg.params.reason !== "prompt_failed") {
+        report("processing");
+        return;
       }
+      if (msg.params.reason === "prompt_completed") report("reply");
+      const w = turnWaiter;
+      turnWaiter = null;
+      w.resolve(msg.params);
     }
   });
 
@@ -765,7 +775,7 @@ async function runProtocolSession(paths, mode, args) {
   child.stdin.on("error", () => failPending(new Error("app-server exited or stopped accepting input.")));
   child.stdout.on("error", () => failPending(new Error("app-server output unavailable.")));
   rl.on("error", () => failPending(new Error("app-server stream closed.")));
-  const deadline = setTimeout(() => {
+  const deadline = timeoutMs === 0 ? null : setTimeout(() => {
     if (sent && activeSessionId && child.stdin.writable) {
       // Best effort only. Never await a stop response from a stalled backend.
       try {
@@ -899,6 +909,7 @@ async function runProtocolSession(paths, mode, args) {
     };
     const sentAt = Date.now();
     sent = true;
+    report("processing");
     const [turnOutcome] = await Promise.all([turnPromise, rpc("session/send", sendParams)]);
     sent = false;
     const read = await rpc("session/read", { sessionId });

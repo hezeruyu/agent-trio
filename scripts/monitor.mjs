@@ -36,6 +36,7 @@ export function observeTurn(options, result, hop, started) {
         from, to: result.target, title, command: result.command,
         parentId: ids.test(parent) ? parent : null,
         requestedModel: safe(options.model), metadataOnly: true, timeoutSeconds: Number(options.timeout ?? 600),
+        idleTimeoutSeconds: Number(options["idle-timeout"] ?? 0),
         launcherPid: process.pid, launcherStartedAt: new Date(started - process.uptime() * 1000).toISOString(),
       }) + line("process", { pid: process.pid }), { flag: "wx", mode: 0o600 });
     } catch { warn(); return; }

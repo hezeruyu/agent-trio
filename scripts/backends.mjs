@@ -170,14 +170,14 @@ function activityOf(event, target) {
   }
 }
 
-function runProcess(binary, args, { cwd, env, input, onLine, onEvent, timeout = 15, watch } = {}) {
+function runProcess(binary, args, { cwd, env, input, onLine, onEvent, timeout = 15, idleTimeout = 0, onPhase, watch } = {}) {
   return new Promise((resolve) => {
     let stdout = "";
     let stderr = "";
     let stopReason = null;
     let spawnError = null;
     const child = spawn(binary, args, {
-      cwd, env, stdio: ["pipe", "pipe", "pipe"], windowsHide: true, detached: !windows,
+      cwd, env, stdio: onPhase ? ["pipe", "pipe", "pipe", "ipc"] : ["pipe", "pipe", "pipe"], windowsHide: true, detached: !windows,
     });
     const cancel = (reason) => {
       if (stopReason) return;
@@ -188,7 +188,17 @@ function runProcess(binary, args, { cwd, env, input, onLine, onEvent, timeout = 
       if (child.exitCode === null && child.signalCode === null) cancel("cancelled");
     });
     const interrupt = () => cancel("interrupted");
-    const timer = setTimeout(() => cancel("timed out"), timeout * 1000);
+    const timer = timeout ? setTimeout(() => cancel("timed out"), timeout * 1000) : null;
+    // A quiet backend is not necessarily stuck. Only enforce silence when explicitly requested.
+    const idle = idleTimeout ? setTimeout(() => cancel("idle timeout"), idleTimeout * 1000) : null;
+    const pulse = () => {
+      if (!stopReason && child.exitCode === null && child.signalCode === null) idle?.refresh();
+    };
+    if (onPhase) child.on("message", phase => {
+      if (phase !== "session" && phase !== "processing" && phase !== "reply") return;
+      pulse();
+      onPhase(phase);
+    });
     process.on("SIGINT", interrupt);
     process.on("SIGTERM", interrupt);
     child.on("error", (error) => { spawnError = error.code ?? "spawn failed"; });
@@ -207,7 +217,10 @@ function runProcess(binary, args, { cwd, env, input, onLine, onEvent, timeout = 
         if (onLine) onLine(line, child.stdin);
         if (onEvent) {
           const event = parseJson(line);
-          if (event && typeof event === "object") onEvent(event);
+          if (event && typeof event === "object") {
+            if (typeof event.type === "string" || typeof event.event === "string") pulse();
+            onEvent(event);
+          }
         }
       });
     } else {
@@ -220,6 +233,7 @@ function runProcess(binary, args, { cwd, env, input, onLine, onEvent, timeout = 
     let releasePipes;
     child.once("exit", () => {
       clearTimeout(timer);
+      clearTimeout(idle);
       unwatch?.();
       unwatch = null;
       releasePipes = setTimeout(() => {
@@ -231,6 +245,7 @@ function runProcess(binary, args, { cwd, env, input, onLine, onEvent, timeout = 
     child.once("close", (code) => {
       unwatch?.();
       clearTimeout(timer);
+      clearTimeout(idle);
       clearTimeout(releasePipes);
       process.removeListener("SIGINT", interrupt);
       process.removeListener("SIGTERM", interrupt);
@@ -251,7 +266,7 @@ function backendFailure(name, run, extra = {}) {
     return failure("Local dispatch cancelled.", 6, { ...details, cancelled: true });
   }
   if (stopReason) return failure(`${name} ${stopReason}.`, 1,
-    { ...details, failureKind: stopReason === "timed out" ? "timeout" : "interrupted" });
+    { ...details, failureKind: stopReason === "idle timeout" ? "idle-timeout" : stopReason === "timed out" ? "timeout" : "interrupted" });
   if (spawnError) return failure(`${name} could not start (${spawnError}).`, 1, { ...details, failureKind: "launch" });
   const diagnostic = `${stderr}\n${backendMessage ?? ""}`;
   if ((code === 2 && /lock|active|in use/i.test(diagnostic))
@@ -456,7 +471,7 @@ async function runCodex(context) {
   args.push("-");
   let threadId, response, completed, diagnostic;
   const run = await runProcess(binary, args, {
-    cwd, env, timeout, input: prompt, watch: context.watch,
+    cwd, env, timeout, input: prompt, idleTimeout: context.idleTimeout, watch: context.watch,
     onEvent(event) {
       context.activity?.(activityOf(event, "codex"));
       if (event.type === "thread.started") threadId ??= event.thread_id;
@@ -526,7 +541,10 @@ async function runZCode(context) {
   }
   const prompt = await context.readPrompt();
   args.push("--prompt-stdin", "--timeout", String(timeout));
-  const run = await zcodeCommand(args, { env, input: prompt, timeout: timeout + 10, watch: context.watch });
+  const run = await zcodeCommand(args, { env, input: prompt, timeout: timeout ? timeout + 10 : 0,
+    idleTimeout: context.idleTimeout, watch: context.watch,
+    onPhase: context.activity ?? (context.idleTimeout ? () => {} : undefined),
+  });
   const reply = parseJson(run.stdout);
   const usage = reply?.usage;
   const details = {
@@ -571,7 +589,7 @@ async function runGemini(context) {
   const input = JSON.stringify({ event: "user", message: { content: prompt } }) + "\n";
   let init, reply;
   const run = await runProcess(binary, args, {
-    cwd, env, input, timeout: timeout + 10, watch: context.watch,
+    cwd, env, input, timeout: timeout ? timeout + 10 : 0, idleTimeout: context.idleTimeout, watch: context.watch,
     onEvent(event) {
       context.activity?.(activityOf(event, "gemini"));
       if (event.event === "init") init ??= event.init;

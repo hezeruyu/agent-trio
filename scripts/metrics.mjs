@@ -44,7 +44,7 @@ export function resultMetrics(data) {
   }
   return {
     durationMs: count(data.durationMs) ? data.durationMs : null,
-    failureKind: ['timeout','interrupted','launch','limit','auth','balance','network','model','config'].includes(data.failureKind)
+    failureKind: ['timeout','idle-timeout','interrupted','launch','limit','auth','balance','network','model','config'].includes(data.failureKind)
       ? data.failureKind : null,
     permissionMode: ['read-only','workspace-write','yolo', 'build', 'edit', 'plan', 'guarded', 'full-access', 'auto', 'accept-edits'].includes(data.permissionMode)
       ? data.permissionMode : null,

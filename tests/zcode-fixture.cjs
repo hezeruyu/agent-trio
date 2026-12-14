@@ -19,6 +19,16 @@ createInterface({ input: process.stdin }).on("line", line => {
       if (scenario === "disconnect") return process.exit(1);
       if (scenario === "rejected") return send({ id, error: { message: "authentication required" } });
       if (scenario === "hang") return;
+      if (scenario === "pulses" || scenario === "unrelated") {
+        const active = scenario === "pulses" ? sessionId : "sess_other";
+        const timer = setInterval(() => send({method: "state.updated",
+          params: {sessionId: active, reason: "progress", text: "PRIVATE-EVENT"}}), 250);
+        setTimeout(() => {
+          clearInterval(timer);
+          send({method: "state.updated", params: {sessionId, reason: "prompt_completed"}});
+        }, 1800);
+        return reply({});
+      }
       if (scenario === "noise") send(null);
       if (scenario === "current-usage") {
         const { DatabaseSync }=require("node:sqlite");
