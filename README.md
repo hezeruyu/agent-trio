@@ -1,6 +1,8 @@
 # Agent Trio
 
-在 Windows 上使用同一个 Skill，让 Codex、ZCode 和 Antigravity 互相派单并收回最终回复。安装到任一宿主后，可以用同一个命令查询后端、开始任务或恢复会话。
+一个让 Codex、ZCode 和 Antigravity 在 Windows 上互相派单、接力执行并返回结果的 Skill。三个客户端都可以发起任务，也可以接单。
+
+[安装独立 Skill](#安装) · [配套桌面看板 Agent Trio Dashboard](https://github.com/hezeruyu/agent-trio-dashboard)
 
 ## 安装
 
