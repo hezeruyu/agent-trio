@@ -4,6 +4,14 @@
 
 [安装独立 Skill](#安装) · [配套桌面看板 Agent Trio Dashboard](https://github.com/hezeruyu/agent-trio-dashboard)
 
+## 59 秒演示 · 从派单到回报
+
+在 Codex 里说一句「请 ZCode 改一下登录页，再转给 Gemini 看看配色」。Skill 负责派单和回报，可选的桌面看板把交接过程展示出来。
+
+https://github.com/user-attachments/assets/a83683da-f238-405b-9403-cb825070abb9
+
+视频使用模拟任务录制，带中文配音和字幕。角色素材来自 CrossPet，详见[作者署名与许可](https://github.com/hezeruyu/agent-trio-dashboard/blob/main/assets/crosspet/LICENSE.md)。
+
 ## 安装
 
 需要 Windows、Node.js 24，以及你计划调用的客户端。先在客户端完成原生登录。ZCode 还需要在桌面客户端配置可用的模型，Antigravity 需要安装官方 `agy` CLI。[Antigravity CLI 安装文档](https://antigravity.google/docs/getting-started/)
